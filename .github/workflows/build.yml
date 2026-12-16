@@ -1,0 +1,108 @@
+name: Build Yasnd iPhone app
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+env:
+  APP_NAME: Yasnd Music
+  APP_ID: com.yasnd.app
+  APP_URL: https://yasnd.com
+
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Create the app shell
+        run: |
+          mkdir app && cd app
+          npm init -y >/dev/null
+          npm install @capacitor/core@7 @capacitor/ios@7
+          npm install -D @capacitor/cli@7 @capacitor/assets@3
+          mkdir www
+          cat > www/index.html <<'HTML'
+          <!doctype html>
+          <html><head><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+          <style>html,body{margin:0;height:100%;background:#000}</style>
+          </head><body></body></html>
+          HTML
+          cat > capacitor.config.json <<JSON
+          {
+            "appId": "${APP_ID}",
+            "appName": "${APP_NAME}",
+            "webDir": "www",
+            "backgroundColor": "#000000",
+            "server": {
+              "url": "${APP_URL}",
+              "allowNavigation": ["yasnd.com", "*.yasnd.com", "*.spotify.com", "*.lovable.app"]
+            },
+            "ios": {
+              "contentInset": "never",
+              "backgroundColor": "#000000",
+              "allowsLinkPreview": false,
+              "scrollEnabled": true
+            }
+          }
+          JSON
+
+      - name: Add the iPhone project
+        working-directory: app
+        run: npx cap add ios
+
+      - name: Icon
+        working-directory: app
+        run: |
+          mkdir -p assets
+          curl -fsSL "${APP_URL}/icon-512.png" -o assets/raw.png
+          # iPhone icons must be 1024px with no transparency
+          sips -s format jpeg assets/raw.png --out assets/flat.jpg >/dev/null
+          sips -s format png -z 1024 1024 assets/flat.jpg --out assets/icon-only.png >/dev/null
+          cp assets/icon-only.png assets/icon-foreground.png
+          cp assets/icon-only.png assets/icon-background.png
+          npx capacitor-assets generate --ios --iconBackgroundColor '#000000' || echo "Icon step failed; keeping the default icon"
+
+      - name: Permissions and settings
+        working-directory: app
+        run: |
+          P=ios/App/App/Info.plist
+          add() { /usr/libexec/PlistBuddy -c "Delete :$1" "$P" 2>/dev/null || true; /usr/libexec/PlistBuddy -c "Add :$1 $2 $3" "$P"; }
+          add NSMicrophoneUsageDescription string "Used for voice notes and calls."
+          add NSCameraUsageDescription string "Used for video calls and taking photos to send."
+          add NSPhotoLibraryUsageDescription string "Used to pick photos to send."
+          add NSPhotoLibraryAddUsageDescription string "Used to save photos from the chat."
+          add ITSAppUsesNonExemptEncryption bool false
+          add UIRequiresFullScreen bool true
+          /usr/libexec/PlistBuddy -c "Delete :UIBackgroundModes" "$P" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$P"
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$P"
+          npx cap sync ios
+
+      - name: Build (unsigned)
+        working-directory: app/ios/App
+        run: |
+          set -o pipefail
+          if [ -d App.xcworkspace ]; then TARGET="-workspace App.xcworkspace"; else TARGET="-project App.xcodeproj"; fi
+          xcodebuild $TARGET -scheme App -configuration Release -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build | tail -n 40
+
+      - name: Package the IPA
+        run: |
+          APP=$(find app/ios/App/build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          test -n "$APP"
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          cd out && zip -qry yasnd.ipa Payload && ls -lh yasnd.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yasnd-ipa
+          path: out/yasnd.ipa
