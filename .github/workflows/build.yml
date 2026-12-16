@@ -17,7 +17,8 @@ env:
 
 jobs:
   ipa:
-    runs-on: macos-15-intel
+    # Apple's newest tools: the real glass tab bar only appears in an app built with the iOS 26 kit
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/setup-node@v4
@@ -33,6 +34,8 @@ jobs:
           npm install @capacitor/keyboard@7 @capacitor/haptics@7 @capacitor/splash-screen@7 @capacitor/share@7 @capacitor/filesystem@7
           # Real Face ID for the private pictures and safe (passkeys only work in Safari, not inside an app)
           npm install @capgo/capacitor-native-biometric@7
+          # A plain cover in the app switcher instead of a picture of the chat or photos
+          npm install @capacitor-community/privacy-screen@6
           npm install -D @capacitor/cli@7 @capacitor/assets@3
           mkdir www
           cat > www/index.html <<'HTML'
@@ -77,6 +80,7 @@ jobs:
             },
             "plugins": {
               "Keyboard": { "resize": "native" },
+              "PrivacyScreen": { "enable": true },
               "SplashScreen": { "launchShowDuration": 6000, "launchAutoHide": true, "launchFadeOutDuration": 220, "backgroundColor": "#000000", "showSpinner": false }
             },
             "ios": {
@@ -92,6 +96,338 @@ jobs:
       - name: Add the iPhone project
         working-directory: app
         run: npx cap add ios
+
+      - name: Apple's own tab bar (Liquid Glass)
+        working-directory: app
+        run: |
+          # A real iPhone tab bar drawn over the page on iOS 26. The page asks for it ("GlassTabs"); on older iOS it
+          # answers "not shown" and the page keeps its own bar. If anything here fails the app is built without it.
+          APPDIR=ios/App/App
+          cp ios/App/App.xcodeproj/project.pbxproj /tmp/project.pbxproj.bak
+          cp $APPDIR/Base.lproj/Main.storyboard /tmp/Main.storyboard.bak
+          cat > $APPDIR/GlassTabs.swift <<'SWIFT'
+          import UIKit
+          import Capacitor
+
+          /// Lets every touch through to the page except those on the tab bar itself.
+          final class GlassPassView: UIView {
+              weak var bar: UIView?
+              var covered = false
+              override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+                  guard let bar = bar, !covered, !isHidden else { return nil }
+                  let inside = bar.convert(point, from: self)
+                  guard bar.bounds.contains(inside) else { return nil }
+                  return super.hitTest(point, with: event)
+              }
+          }
+
+          @objc(GlassTabsPlugin)
+          public class GlassTabsPlugin: CAPPlugin, CAPBridgedPlugin, UITabBarControllerDelegate {
+              public let identifier = "GlassTabsPlugin"
+              public let jsName = "GlassTabs"
+              public let pluginMethods: [CAPPluginMethod] = [
+                  CAPPluginMethod(name: "show", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "update", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "cover", returnType: CAPPluginReturnPromise)
+              ]
+
+              private var tabs: UITabBarController?
+              private var holder: GlassPassView?
+              private var keys: [String] = []
+              private var covered = false
+
+              /// Only iOS 26 and later, in an app built with the iOS 26 kit, draws the glass bar.
+              private func glassAvailable() -> Bool {
+                  #if compiler(>=6.2)
+                  if #available(iOS 26.0, *) { return true }
+                  #endif
+                  return false
+              }
+
+              @objc func show(_ call: CAPPluginCall) {
+                  let items = call.getArray("items", JSObject.self) ?? []
+                  let selected = call.getString("selected")
+                  let tint = call.getString("tint")
+                  DispatchQueue.main.async {
+                      guard self.glassAvailable(), !items.isEmpty, let host = self.bridge?.viewController else {
+                          call.resolve(["shown": false])
+                          return
+                      }
+                      // Built hidden: it appears only once the page, having heard the answer, asks for it ("cover").
+                      // A page that gave up waiting or went away never does, so no bar is left over it.
+                      self.covered = true
+                      self.build(host: host, items: items)
+                      self.apply(selected: selected, badges: nil, tint: tint)
+                      call.resolve(["shown": self.tabs != nil])
+                  }
+              }
+
+              @objc func update(_ call: CAPPluginCall) {
+                  let selected = call.getString("selected")
+                  let badges = call.getObject("badges")
+                  let tint = call.getString("tint")
+                  DispatchQueue.main.async {
+                      self.apply(selected: selected, badges: badges, tint: tint)
+                      call.resolve()
+                  }
+              }
+
+              @objc func cover(_ call: CAPPluginCall) {
+                  let hidden = call.getBool("hidden") ?? false
+                  DispatchQueue.main.async {
+                      self.setCovered(hidden, animated: true)
+                      call.resolve()
+                  }
+              }
+
+              private func setCovered(_ hidden: Bool, animated: Bool) {
+                  covered = hidden
+                  guard let pass = holder, let controller = tabs else { return }
+                  pass.covered = hidden
+                  if #available(iOS 18.0, *) {
+                      controller.setTabBarHidden(hidden, animated: animated)
+                  } else {
+                      UIView.animate(withDuration: animated ? 0.2 : 0) { pass.alpha = hidden ? 0 : 1 }
+                  }
+              }
+
+              private func build(host: UIViewController, items: [JSObject]) {
+                  if let old = tabs {
+                      old.willMove(toParent: nil)
+                      old.view.removeFromSuperview()
+                      old.removeFromParent()
+                  }
+                  holder?.removeFromSuperview()
+                  tabs = nil
+                  holder = nil
+                  keys = []
+
+                  var pages: [UIViewController] = []
+                  for item in items {
+                      guard let key = item["key"] as? String else { continue }
+                      let page = UIViewController()
+                      page.view.backgroundColor = .clear
+                      page.view.isOpaque = false
+                      page.view.isUserInteractionEnabled = false
+                      let symbol = (item["icon"] as? String) ?? "circle"
+                      page.tabBarItem = UITabBarItem(title: item["label"] as? String, image: UIImage(systemName: symbol), selectedImage: nil)
+                      pages.append(page)
+                      keys.append(key)
+                  }
+                  guard !pages.isEmpty else { return }
+
+                  let controller = UITabBarController()
+                  controller.overrideUserInterfaceStyle = .dark
+                  controller.delegate = self
+                  controller.setViewControllers(pages, animated: false)
+                  controller.view.backgroundColor = .clear
+                  controller.view.isOpaque = false
+
+                  // Only a strip at the bottom of the screen, so nothing of this can ever cover the page itself
+                  let bounds = host.view.bounds
+                  let strip: CGFloat = min(160, bounds.height)
+                  let pass = GlassPassView(frame: CGRect(x: 0, y: bounds.height - strip, width: bounds.width, height: strip))
+                  pass.backgroundColor = .clear
+                  pass.isOpaque = false
+                  pass.autoresizingMask = [.flexibleWidth, .flexibleTopMargin]
+                  pass.bar = controller.tabBar
+
+                  host.addChild(controller)
+                  controller.view.frame = pass.bounds
+                  controller.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                  pass.addSubview(controller.view)
+                  host.view.addSubview(pass)
+                  controller.didMove(toParent: host)
+
+                  tabs = controller
+                  holder = pass
+                  setCovered(covered, animated: false)
+              }
+
+              private func apply(selected: String?, badges: JSObject?, tint: String?) {
+                  guard let controller = tabs else { return }
+                  if let tint = tint, let color = GlassTabsPlugin.color(tint) {
+                      controller.tabBar.tintColor = color
+                  }
+                  if let selected = selected, let index = keys.firstIndex(of: selected), controller.selectedIndex != index {
+                      controller.selectedIndex = index
+                  }
+                  if let badges = badges, let pages = controller.viewControllers {
+                      for (index, page) in pages.enumerated() where index < keys.count {
+                          let text = (badges[keys[index]] as? String) ?? ""
+                          page.tabBarItem.badgeValue = text.isEmpty ? nil : text
+                      }
+                  }
+              }
+
+              public func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
+                  let index = tabBarController.selectedIndex
+                  guard index >= 0, index < keys.count else { return }
+                  bridge?.triggerJSEvent(eventName: "glassTabs", target: "window", data: "{\"tab\":\"\(keys[index])\"}")
+              }
+
+              private static func color(_ hex: String) -> UIColor? {
+                  var text = hex.trimmingCharacters(in: .whitespaces)
+                  if text.hasPrefix("#") { text.removeFirst() }
+                  guard text.count == 6, let value = UInt32(text, radix: 16) else { return nil }
+                  return UIColor(red: CGFloat((value >> 16) & 0xff) / 255, green: CGFloat((value >> 8) & 0xff) / 255, blue: CGFloat(value & 0xff) / 255, alpha: 1)
+              }
+          }
+
+          /// The app's screen, with the tab bar ability added to what the page can ask for.
+          class AppViewController: CAPBridgeViewController {
+              override func capacitorDidLoad() {
+                  bridge?.registerPluginInstance(GlassTabsPlugin())
+                  GlassExtras.register(bridge)
+              }
+          }
+          SWIFT
+          cat > $APPDIR/GlassPieces.swift <<'SWIFT'
+          import UIKit
+          import Capacitor
+
+          /// Apple's glass over the chat's still pieces. The page says where each piece sits and what goes on it; this draws
+          /// real glass there with the icons and words on top. It never takes a touch: the page's own buttons underneath do.
+          @objc(GlassPiecesPlugin)
+          public class GlassPiecesPlugin: CAPPlugin, CAPBridgedPlugin {
+              public let identifier = "GlassPiecesPlugin"
+              public let jsName = "GlassPieces"
+              public let pluginMethods: [CAPPluginMethod] = [
+                  CAPPluginMethod(name: "place", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "clear", returnType: CAPPluginReturnPromise)
+              ]
+
+              private var layer: UIView?
+
+              private func glassAvailable() -> Bool {
+                  #if compiler(>=6.2)
+                  if #available(iOS 26.0, *) { return true }
+                  #endif
+                  return false
+              }
+
+              private static func num(_ value: Any?) -> CGFloat {
+                  if let number = value as? NSNumber { return CGFloat(truncating: number) }
+                  if let number = value as? Double { return CGFloat(number) }
+                  return 0
+              }
+
+              private static func list(_ value: Any?) -> [[String: Any]] {
+                  return (value as? [Any])?.compactMap { $0 as? [String: Any] } ?? []
+              }
+
+              private static func color(_ value: Any?) -> UIColor {
+                  guard var text = value as? String else { return .white }
+                  if text.hasPrefix("#") { text.removeFirst() }
+                  guard text.count == 6, let hex = UInt32(text, radix: 16) else { return .white }
+                  return UIColor(red: CGFloat((hex >> 16) & 0xff) / 255, green: CGFloat((hex >> 8) & 0xff) / 255, blue: CGFloat(hex & 0xff) / 255, alpha: 1)
+              }
+
+              private static func weight(_ value: CGFloat) -> UIFont.Weight {
+                  if value >= 700 { return .bold }
+                  if value >= 600 { return .semibold }
+                  if value >= 500 { return .medium }
+                  return .regular
+              }
+
+              @objc func place(_ call: CAPPluginCall) {
+                  let pieces = GlassPiecesPlugin.list(call.getArray("pieces"))
+                  let dark = call.getBool("dark") ?? true
+                  DispatchQueue.main.async {
+                      guard self.glassAvailable(), !pieces.isEmpty, let host = self.bridge?.viewController, let web = self.bridge?.webView else {
+                          call.resolve(["shown": false])
+                          return
+                      }
+                      let layer = self.layer ?? UIView(frame: host.view.bounds)
+                      if self.layer == nil {
+                          layer.backgroundColor = .clear
+                          layer.isOpaque = false
+                          layer.isUserInteractionEnabled = false
+                          layer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                          host.view.addSubview(layer)
+                          self.layer = layer
+                      }
+                      layer.frame = host.view.bounds
+                      layer.subviews.forEach { $0.removeFromSuperview() }
+                      layer.overrideUserInterfaceStyle = dark ? .dark : .light
+                      var drawn = 0
+                      for piece in pieces {
+                          let box = CGRect(x: GlassPiecesPlugin.num(piece["x"]), y: GlassPiecesPlugin.num(piece["y"]), width: GlassPiecesPlugin.num(piece["w"]), height: GlassPiecesPlugin.num(piece["h"]))
+                          guard box.width >= 4, box.height >= 4 else { continue }
+                          let frame = layer.convert(box, from: web)
+                          #if compiler(>=6.2)
+                          if #available(iOS 26.0, *) {
+                              let glass = UIVisualEffectView(effect: UIGlassEffect())
+                              glass.frame = frame
+                              glass.isUserInteractionEnabled = false
+                              glass.layer.cornerRadius = min(GlassPiecesPlugin.num(piece["radius"]), frame.height / 2)
+                              glass.layer.cornerCurve = .continuous
+                              glass.clipsToBounds = true
+                              for icon in GlassPiecesPlugin.list(piece["icons"]) {
+                                  let name = (icon["symbol"] as? String) ?? "circle"
+                                  let shape = UIImage.SymbolConfiguration(pointSize: max(8, GlassPiecesPlugin.num(icon["pt"])), weight: .medium)
+                                  guard let image = UIImage(systemName: name, withConfiguration: shape) else { continue }
+                                  let view = UIImageView(image: image)
+                                  view.tintColor = GlassPiecesPlugin.color(icon["color"])
+                                  view.alpha = icon["alpha"] == nil ? 1 : GlassPiecesPlugin.num(icon["alpha"])
+                                  view.sizeToFit()
+                                  view.center = CGPoint(x: GlassPiecesPlugin.num(icon["x"]) - box.minX, y: GlassPiecesPlugin.num(icon["y"]) - box.minY)
+                                  glass.contentView.addSubview(view)
+                              }
+                              for text in GlassPiecesPlugin.list(piece["texts"]) {
+                                  let label = UILabel(frame: CGRect(x: GlassPiecesPlugin.num(text["x"]) - box.minX, y: GlassPiecesPlugin.num(text["y"]) - box.minY, width: GlassPiecesPlugin.num(text["w"]), height: GlassPiecesPlugin.num(text["h"])))
+                                  label.text = text["text"] as? String
+                                  label.font = UIFont.systemFont(ofSize: max(8, GlassPiecesPlugin.num(text["pt"])), weight: GlassPiecesPlugin.weight(GlassPiecesPlugin.num(text["weight"])))
+                                  label.textColor = GlassPiecesPlugin.color(text["color"])
+                                  label.lineBreakMode = .byTruncatingTail
+                                  label.baselineAdjustment = .alignCenters
+                                  glass.contentView.addSubview(label)
+                              }
+                              layer.addSubview(glass)
+                              drawn += 1
+                          }
+                          #endif
+                      }
+                      layer.isHidden = drawn == 0
+                      call.resolve(["shown": drawn > 0])
+                  }
+              }
+
+              @objc func clear(_ call: CAPPluginCall) {
+                  DispatchQueue.main.async {
+                      self.layer?.subviews.forEach { $0.removeFromSuperview() }
+                      self.layer?.isHidden = true
+                      call.resolve()
+                  }
+              }
+          }
+
+          /// What the app's screen adds beyond the tab bar.
+          enum GlassExtras {
+              static func register(_ bridge: CAPBridgeProtocol?) {
+                  bridge?.registerPluginInstance(GlassPiecesPlugin())
+              }
+          }
+          SWIFT
+          undo() {
+            echo "::warning::Apple's tab bar could not be added ($1); building without it"
+            cp /tmp/project.pbxproj.bak ios/App/App.xcodeproj/project.pbxproj
+            cp /tmp/Main.storyboard.bak $APPDIR/Base.lproj/Main.storyboard
+            rm -f $APPDIR/GlassTabs.swift $APPDIR/GlassPieces.swift
+          }
+          ruby -e "require 'xcodeproj'" 2>/dev/null || gem install xcodeproj --user-install >/dev/null 2>&1 || sudo gem install xcodeproj >/dev/null 2>&1 || true
+          cat > /tmp/addfile.rb <<'RUBY'
+          require 'xcodeproj'
+          project = Xcodeproj::Project.open('ios/App/App.xcodeproj')
+          target = project.targets.find { |t| t.name == 'App' } or abort('no App target')
+          group = project.main_group.find_subpath('App', false) or abort('no App group')
+          target.add_file_references([group.new_reference('GlassTabs.swift'), group.new_reference('GlassPieces.swift')])
+          project.save
+          RUBY
+          if ! ruby /tmp/addfile.rb; then undo "project file"; exit 0; fi
+          sed -i '' 's/customClass="CAPBridgeViewController" customModule="Capacitor"/customClass="AppViewController" customModule="App" customModuleProvider="target"/' $APPDIR/Base.lproj/Main.storyboard
+          if ! grep -q 'customClass="AppViewController"' $APPDIR/Base.lproj/Main.storyboard; then undo "storyboard"; exit 0; fi
+          echo "GLASS_TABS=1" >> "$GITHUB_ENV"
 
       - name: Icon and launch screen
         working-directory: app
@@ -146,10 +482,32 @@ jobs:
         run: |
           set -o pipefail
           if [ -d App.xcworkspace ]; then TARGET="-workspace App.xcworkspace"; else TARGET="-project App.xcodeproj"; fi
-          xcodebuild $TARGET -scheme App -configuration Release -sdk iphoneos \
-            -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build | tail -n 40
+          make() {
+            xcodebuild $TARGET -scheme App -configuration Release -sdk iphoneos \
+              -derivedDataPath build \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+              build > /tmp/build.log 2>&1
+          }
+          xcodebuild -version
+          if ! make; then
+            if [ "$GLASS_TABS" = "1" ]; then
+              # First leave out only the chat's glass pieces, keeping the tab bar; if that still fails, leave out both
+              echo "::warning::The chat's Apple glass did not build; trying with the tab bar only. The lines below say why."
+              grep -n "error:" /tmp/build.log | head -n 30 || true
+              printf 'import Capacitor\nenum GlassExtras { static func register(_ bridge: CAPBridgeProtocol?) {} }\n' > App/GlassPieces.swift
+              if ! make; then
+                echo "::warning::Apple's tab bar did not build either; this IPA is made without any of Apple's glass. The lines below say why."
+                grep -n "error:" /tmp/build.log | head -n 30 || true
+                cp /tmp/project.pbxproj.bak App.xcodeproj/project.pbxproj
+                cp /tmp/Main.storyboard.bak App/Base.lproj/Main.storyboard
+                rm -f App/GlassTabs.swift App/GlassPieces.swift
+                make || { tail -n 60 /tmp/build.log; exit 1; }
+              fi
+            else
+              tail -n 60 /tmp/build.log; exit 1
+            fi
+          fi
+          tail -n 15 /tmp/build.log
 
       - name: Package the IPA
         run: |
