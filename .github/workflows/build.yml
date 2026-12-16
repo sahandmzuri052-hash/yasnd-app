@@ -31,6 +31,8 @@ jobs:
           npm install @capacitor/core@7 @capacitor/ios@7
           # What makes it feel like an app: keyboard events, real vibrations, launch screen, share sheet and saving files
           npm install @capacitor/keyboard@7 @capacitor/haptics@7 @capacitor/splash-screen@7 @capacitor/share@7 @capacitor/filesystem@7
+          # Real Face ID for the private pictures and safe (passkeys only work in Safari, not inside an app)
+          npm install @capgo/capacitor-native-biometric@7
           npm install -D @capacitor/cli@7 @capacitor/assets@3
           mkdir www
           cat > www/index.html <<'HTML'
@@ -131,6 +133,7 @@ jobs:
           add NSCameraUsageDescription string "Used for video calls and taking photos to send."
           add NSPhotoLibraryUsageDescription string "Used to pick photos to send."
           add NSPhotoLibraryAddUsageDescription string "Used to save photos from the chat."
+          add NSFaceIDUsageDescription string "Used to open your private pictures and safe."
           add ITSAppUsesNonExemptEncryption bool false
           add UIRequiresFullScreen bool true
           /usr/libexec/PlistBuddy -c "Delete :UIBackgroundModes" "$P" 2>/dev/null || true
