@@ -293,7 +293,13 @@ jobs:
           final class GlassPiecesPassView: UIView {
               override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
                   let hit = super.hitTest(point, with: event)
-                  return hit is UITextView ? hit : nil
+                  // A touch on the field can land on a view inside it (its text canvas or caret), not the field itself.
+                  var view = hit
+                  while let now = view {
+                      if now is UITextView { return hit }
+                      view = now.superview
+                  }
+                  return nil
               }
           }
 
@@ -314,6 +320,8 @@ jobs:
               ]
 
               private var layer: GlassPiecesPassView?
+              private var piecesByID: [String: UIVisualEffectView] = [:]
+              private var decorationByID: [String: Data] = [:]
               private var composerGlass: UIVisualEffectView?
               private var composer: UITextView?
               private var placeholder: UILabel?
@@ -509,7 +517,9 @@ jobs:
                       }
                       layer.frame = host.view.bounds
                       layer.overrideUserInterfaceStyle = dark ? .dark : .light
-                      layer.subviews.forEach { view in if view !== self.composerGlass { view.removeFromSuperview() } }
+                      // Keep the material alive across status updates and viewport movement.
+                      // Recreating UIGlassEffect on each place restarts its visual settling.
+                      var kept = Set<String>()
                       var drawn = 0, hasComposer = false
                       for piece in pieces {
                           if piece["id"] as? String == "composer", piece["input"] != nil {
@@ -522,18 +532,35 @@ jobs:
                           let frame = layer.convert(box, from: web)
                           #if compiler(>=6.2)
                           if #available(iOS 26.0, *) {
-                              let glass = UIVisualEffectView(effect: UIGlassEffect())
-                              glass.frame = frame
+                              guard let id = piece["id"] as? String else { continue }
+                              kept.insert(id)
+                              let glass: UIVisualEffectView
+                              if let existing = self.piecesByID[id] { glass = existing }
+                              else {
+                                  glass = UIVisualEffectView(effect: UIGlassEffect())
+                                  self.piecesByID[id] = glass
+                                  layer.addSubview(glass)
+                              }
+                              UIView.performWithoutAnimation { glass.frame = frame }
                               glass.isUserInteractionEnabled = false
                               glass.layer.cornerRadius = min(GlassPiecesPlugin.num(piece["radius"]), frame.height / 2)
                               glass.layer.cornerCurve = .continuous
                               glass.clipsToBounds = true
-                              GlassPiecesPlugin.decorate(glass, piece: piece, box: box)
+                              let decoration: [String: Any] = ["icons": piece["icons"] ?? [], "texts": piece["texts"] ?? [], "x": box.minX, "y": box.minY]
+                              let stamp = try? JSONSerialization.data(withJSONObject: decoration, options: [.sortedKeys])
+                              if stamp != self.decorationByID[id] {
+                                  glass.contentView.subviews.forEach { $0.removeFromSuperview() }
+                                  GlassPiecesPlugin.decorate(glass, piece: piece, box: box)
+                                  self.decorationByID[id] = stamp
+                              }
                               GlassPiecesPlugin.cutouts(glass, piece: piece, box: box)
-                              layer.addSubview(glass)
                               drawn += 1
                           }
                           #endif
+                      }
+                      for id in Array(self.piecesByID.keys) where !kept.contains(id) {
+                          self.piecesByID.removeValue(forKey: id)?.removeFromSuperview()
+                          self.decorationByID.removeValue(forKey: id)
                       }
                       if !hasComposer { self.composerGlass?.isHidden = true }
                       layer.isHidden = drawn == 0
@@ -557,6 +584,8 @@ jobs:
               @objc func clear(_ call: CAPPluginCall) {
                   let keepComposer = call.getBool("keepComposer") ?? false
                   DispatchQueue.main.async {
+                      self.piecesByID.removeAll()
+                      self.decorationByID.removeAll()
                       self.layer?.subviews.forEach { view in
                           if view === self.composerGlass { view.isHidden = !(keepComposer && self.composer != nil) }
                           else { view.removeFromSuperview() }
@@ -588,6 +617,8 @@ jobs:
                       self.composer?.delegate = nil
                       self.layer?.removeFromSuperview()
                       self.layer = nil
+                      self.piecesByID.removeAll()
+                      self.decorationByID.removeAll()
                       self.composerGlass = nil
                       self.composer = nil
                       self.placeholder = nil
