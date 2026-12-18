@@ -289,18 +289,36 @@ jobs:
           import UIKit
           import Capacitor
 
-          /// Apple's glass over the chat's still pieces. The page says where each piece sits and what goes on it; this draws
-          /// real glass there with the icons and words on top. It never takes a touch: the page's own buttons underneath do.
+          /// The glass overlay passes every touch to the page except a touch on its native message field.
+          final class GlassPiecesPassView: UIView {
+              override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+                  let hit = super.hitTest(point, with: event)
+                  return hit is UITextView ? hit : nil
+              }
+          }
+
+          /// Apple's glass over the chat's still pieces. The message pill also owns a real UITextView above the glass,
+          /// so its caret and typed words stay readable instead of sitting underneath a blur.
           @objc(GlassPiecesPlugin)
-          public class GlassPiecesPlugin: CAPPlugin, CAPBridgedPlugin {
+          public class GlassPiecesPlugin: CAPPlugin, CAPBridgedPlugin, UITextViewDelegate {
               public let identifier = "GlassPiecesPlugin"
               public let jsName = "GlassPieces"
               public let pluginMethods: [CAPPluginMethod] = [
+                  CAPPluginMethod(name: "capabilities", returnType: CAPPluginReturnPromise),
                   CAPPluginMethod(name: "place", returnType: CAPPluginReturnPromise),
-                  CAPPluginMethod(name: "clear", returnType: CAPPluginReturnPromise)
+                  CAPPluginMethod(name: "moveComposer", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "clear", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "focusComposer", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "blurComposer", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "destroy", returnType: CAPPluginReturnPromise)
               ]
 
-              private var layer: UIView?
+              private var layer: GlassPiecesPassView?
+              private var composerGlass: UIVisualEffectView?
+              private var composer: UITextView?
+              private var placeholder: UILabel?
+              private var composerLimit = 4000
+              private var composerSingle = false
 
               private func glassAvailable() -> Bool {
                   #if compiler(>=6.2)
@@ -333,28 +351,172 @@ jobs:
                   return .regular
               }
 
+              /// Text stays on this phone: the native field hands it straight back to the page's existing locked draft.
+              private func tell(_ event: String, value: String = "") {
+                  guard let web = bridge?.webView,
+                        let data = try? JSONSerialization.data(withJSONObject: ["event": event, "value": value]),
+                        let json = String(data: data, encoding: .utf8) else { return }
+                  web.evaluateJavaScript("window.dispatchEvent(new CustomEvent('yasnd:native-composer',{detail:\(json)}))")
+              }
+
+              /// A game or a row of emoji stays sharp inside a clear hole; Apple's glass remains around it.
+              private static func cutouts(_ glass: UIVisualEffectView, piece: [String: Any], box: CGRect) {
+                  let holes = GlassPiecesPlugin.list(piece["holes"])
+                  if holes.isEmpty { return }
+                  let path = UIBezierPath(rect: glass.bounds)
+                  for hole in holes {
+                      let at = CGRect(x: GlassPiecesPlugin.num(hole["x"]) - box.minX,
+                                      y: GlassPiecesPlugin.num(hole["y"]) - box.minY,
+                                      width: GlassPiecesPlugin.num(hole["w"]),
+                                      height: GlassPiecesPlugin.num(hole["h"]))
+                      if at.width < 2 || at.height < 2 { continue }
+                      path.append(UIBezierPath(roundedRect: at, cornerRadius: GlassPiecesPlugin.num(hole["radius"])))
+                  }
+                  let mask = CAShapeLayer()
+                  mask.frame = glass.bounds
+                  mask.path = path.cgPath
+                  mask.fillRule = .evenOdd
+                  glass.layer.mask = mask
+              }
+
+              private static func decorate(_ glass: UIVisualEffectView, piece: [String: Any], box: CGRect) {
+                  for icon in GlassPiecesPlugin.list(piece["icons"]) {
+                      let name = (icon["symbol"] as? String) ?? "circle"
+                      let shape = UIImage.SymbolConfiguration(pointSize: max(8, GlassPiecesPlugin.num(icon["pt"])), weight: .medium)
+                      guard let image = UIImage(systemName: name, withConfiguration: shape) else { continue }
+                      let view = UIImageView(image: image)
+                      view.tintColor = GlassPiecesPlugin.color(icon["color"])
+                      view.alpha = icon["alpha"] == nil ? 1 : GlassPiecesPlugin.num(icon["alpha"])
+                      view.sizeToFit()
+                      view.center = CGPoint(x: GlassPiecesPlugin.num(icon["x"]) - box.minX, y: GlassPiecesPlugin.num(icon["y"]) - box.minY)
+                      glass.contentView.addSubview(view)
+                  }
+                  for text in GlassPiecesPlugin.list(piece["texts"]) {
+                      let label = UILabel(frame: CGRect(x: GlassPiecesPlugin.num(text["x"]) - box.minX, y: GlassPiecesPlugin.num(text["y"]) - box.minY, width: GlassPiecesPlugin.num(text["w"]), height: GlassPiecesPlugin.num(text["h"])))
+                      label.text = text["text"] as? String
+                      label.font = UIFont.systemFont(ofSize: max(8, GlassPiecesPlugin.num(text["pt"])), weight: GlassPiecesPlugin.weight(GlassPiecesPlugin.num(text["weight"])))
+                      label.textColor = GlassPiecesPlugin.color(text["color"])
+                      label.numberOfLines = 0
+                      label.lineBreakMode = .byTruncatingTail
+                      label.baselineAdjustment = .alignCenters
+                      glass.contentView.addSubview(label)
+                  }
+              }
+
+              @discardableResult
+              private func updateComposer(_ piece: [String: Any], web: UIView, layer: UIView) -> Bool {
+                  #if compiler(>=6.2)
+                  if #available(iOS 26.0, *) {
+                      guard let input = piece["input"] as? [String: Any] else { return false }
+                      let box = CGRect(x: GlassPiecesPlugin.num(piece["x"]), y: GlassPiecesPlugin.num(piece["y"]), width: GlassPiecesPlugin.num(piece["w"]), height: GlassPiecesPlugin.num(piece["h"]))
+                      guard box.width >= 4, box.height >= 4 else { return false }
+                      let glass: UIVisualEffectView
+                      if let existing = composerGlass { glass = existing }
+                      else {
+                          glass = UIVisualEffectView(effect: UIGlassEffect())
+                          glass.isUserInteractionEnabled = true
+                          glass.layer.cornerCurve = .continuous
+                          glass.clipsToBounds = true
+                          composerGlass = glass
+                      }
+                      glass.frame = layer.convert(box, from: web)
+                      glass.isHidden = false
+                      glass.layer.cornerRadius = min(GlassPiecesPlugin.num(piece["radius"]), glass.frame.height / 2)
+                      glass.contentView.subviews.forEach { view in
+                          if view !== composer && view !== placeholder { view.removeFromSuperview() }
+                      }
+
+                      let font = UIFont.systemFont(ofSize: max(8, GlassPiecesPlugin.num(input["pt"])))
+                      let ink = GlassPiecesPlugin.color(input["color"])
+                      let line = max(12, GlassPiecesPlugin.num(input["line"]))
+                      let field: UITextView
+                      if let existing = composer { field = existing }
+                      else {
+                          field = UITextView(frame: .zero)
+                          field.backgroundColor = .clear
+                          field.isOpaque = false
+                          field.delegate = self
+                          field.autocapitalizationType = .sentences
+                          field.autocorrectionType = .yes
+                          field.spellCheckingType = .yes
+                          field.returnKeyType = .default
+                          field.keyboardDismissMode = .none
+                          field.showsVerticalScrollIndicator = false
+                          field.alwaysBounceVertical = false
+                          field.textContainer.lineFragmentPadding = 0
+                          field.textContainer.widthTracksTextView = true
+                          composer = field
+                      }
+                      field.font = font
+                      field.textColor = ink
+                      field.accessibilityLabel = (input["label"] as? String) ?? "Message"
+                      field.textContainerInset = UIEdgeInsets(top: GlassPiecesPlugin.num(input["top"]), left: GlassPiecesPlugin.num(input["left"]), bottom: GlassPiecesPlugin.num(input["bottom"]), right: GlassPiecesPlugin.num(input["right"]))
+                      let paragraph = NSMutableParagraphStyle()
+                      paragraph.minimumLineHeight = line
+                      paragraph.maximumLineHeight = line
+                      field.typingAttributes = [.font: font, .foregroundColor: ink, .paragraphStyle: paragraph]
+                      field.frame = CGRect(x: GlassPiecesPlugin.num(input["x"]) - box.minX, y: GlassPiecesPlugin.num(input["y"]) - box.minY, width: GlassPiecesPlugin.num(input["w"]), height: GlassPiecesPlugin.num(input["h"]))
+                      composerLimit = max(1, Int(GlassPiecesPlugin.num(input["maxLength"])))
+                      composerSingle = (input["single"] as? Bool) ?? false
+                      field.returnKeyType = composerSingle ? .search : .default
+                      let value = (input["value"] as? String) ?? ""
+                      if field.text != value {
+                          field.text = value
+                          field.selectedRange = NSRange(location: (value as NSString).length, length: 0)
+                      }
+
+                      let hint: UILabel
+                      if let existing = placeholder { hint = existing }
+                      else {
+                          hint = UILabel(frame: .zero)
+                          hint.isUserInteractionEnabled = false
+                          placeholder = hint
+                      }
+                      hint.text = (input["placeholder"] as? String) ?? "Message"
+                      hint.font = font
+                      hint.textColor = GlassPiecesPlugin.color(input["placeholderColor"])
+                      hint.isHidden = !value.isEmpty
+                      hint.frame = CGRect(x: field.frame.minX + field.textContainerInset.left, y: field.frame.minY + field.textContainerInset.top, width: max(0, field.frame.width - field.textContainerInset.left - field.textContainerInset.right), height: line)
+                      GlassPiecesPlugin.decorate(glass, piece: piece, box: box)
+                      glass.contentView.addSubview(hint)
+                      glass.contentView.addSubview(field)
+                      if glass.superview == nil { layer.addSubview(glass) }
+                      return true
+                  }
+                  #endif
+                  return false
+              }
+
+              @objc func capabilities(_ call: CAPPluginCall) {
+                  call.resolve(["composer": glassAvailable()])
+              }
+
               @objc func place(_ call: CAPPluginCall) {
                   let pieces = GlassPiecesPlugin.list(call.getArray("pieces"))
                   let dark = call.getBool("dark") ?? true
                   DispatchQueue.main.async {
                       guard self.glassAvailable(), !pieces.isEmpty, let host = self.bridge?.viewController, let web = self.bridge?.webView else {
-                          call.resolve(["shown": false])
+                          call.resolve(["shown": false, "composer": false])
                           return
                       }
-                      let layer = self.layer ?? UIView(frame: host.view.bounds)
+                      let layer = self.layer ?? GlassPiecesPassView(frame: host.view.bounds)
                       if self.layer == nil {
                           layer.backgroundColor = .clear
                           layer.isOpaque = false
-                          layer.isUserInteractionEnabled = false
                           layer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
                           host.view.addSubview(layer)
                           self.layer = layer
                       }
                       layer.frame = host.view.bounds
-                      layer.subviews.forEach { $0.removeFromSuperview() }
                       layer.overrideUserInterfaceStyle = dark ? .dark : .light
-                      var drawn = 0
+                      layer.subviews.forEach { view in if view !== self.composerGlass { view.removeFromSuperview() } }
+                      var drawn = 0, hasComposer = false
                       for piece in pieces {
+                          if piece["id"] as? String == "composer", piece["input"] != nil {
+                              hasComposer = self.updateComposer(piece, web: web, layer: layer)
+                              if hasComposer { drawn += 1 }
+                              continue
+                          }
                           let box = CGRect(x: GlassPiecesPlugin.num(piece["x"]), y: GlassPiecesPlugin.num(piece["y"]), width: GlassPiecesPlugin.num(piece["w"]), height: GlassPiecesPlugin.num(piece["h"]))
                           guard box.width >= 4, box.height >= 4 else { continue }
                           let frame = layer.convert(box, from: web)
@@ -366,42 +528,85 @@ jobs:
                               glass.layer.cornerRadius = min(GlassPiecesPlugin.num(piece["radius"]), frame.height / 2)
                               glass.layer.cornerCurve = .continuous
                               glass.clipsToBounds = true
-                              for icon in GlassPiecesPlugin.list(piece["icons"]) {
-                                  let name = (icon["symbol"] as? String) ?? "circle"
-                                  let shape = UIImage.SymbolConfiguration(pointSize: max(8, GlassPiecesPlugin.num(icon["pt"])), weight: .medium)
-                                  guard let image = UIImage(systemName: name, withConfiguration: shape) else { continue }
-                                  let view = UIImageView(image: image)
-                                  view.tintColor = GlassPiecesPlugin.color(icon["color"])
-                                  view.alpha = icon["alpha"] == nil ? 1 : GlassPiecesPlugin.num(icon["alpha"])
-                                  view.sizeToFit()
-                                  view.center = CGPoint(x: GlassPiecesPlugin.num(icon["x"]) - box.minX, y: GlassPiecesPlugin.num(icon["y"]) - box.minY)
-                                  glass.contentView.addSubview(view)
-                              }
-                              for text in GlassPiecesPlugin.list(piece["texts"]) {
-                                  let label = UILabel(frame: CGRect(x: GlassPiecesPlugin.num(text["x"]) - box.minX, y: GlassPiecesPlugin.num(text["y"]) - box.minY, width: GlassPiecesPlugin.num(text["w"]), height: GlassPiecesPlugin.num(text["h"])))
-                                  label.text = text["text"] as? String
-                                  label.font = UIFont.systemFont(ofSize: max(8, GlassPiecesPlugin.num(text["pt"])), weight: GlassPiecesPlugin.weight(GlassPiecesPlugin.num(text["weight"])))
-                                  label.textColor = GlassPiecesPlugin.color(text["color"])
-                                  label.lineBreakMode = .byTruncatingTail
-                                  label.baselineAdjustment = .alignCenters
-                                  glass.contentView.addSubview(label)
-                              }
+                              GlassPiecesPlugin.decorate(glass, piece: piece, box: box)
+                              GlassPiecesPlugin.cutouts(glass, piece: piece, box: box)
                               layer.addSubview(glass)
                               drawn += 1
                           }
                           #endif
                       }
+                      if !hasComposer { self.composerGlass?.isHidden = true }
                       layer.isHidden = drawn == 0
-                      call.resolve(["shown": drawn > 0])
+                      call.resolve(["shown": drawn > 0, "composer": hasComposer])
+                  }
+              }
+
+              @objc func moveComposer(_ call: CAPPluginCall) {
+                  let piece = call.getObject("piece")
+                  DispatchQueue.main.async {
+                      guard let piece = piece, let web = self.bridge?.webView, let layer = self.layer else {
+                          call.resolve(["shown": false])
+                          return
+                      }
+                      let shown = self.updateComposer(piece, web: web, layer: layer)
+                      if shown { layer.isHidden = false }
+                      call.resolve(["shown": shown])
                   }
               }
 
               @objc func clear(_ call: CAPPluginCall) {
+                  let keepComposer = call.getBool("keepComposer") ?? false
                   DispatchQueue.main.async {
-                      self.layer?.subviews.forEach { $0.removeFromSuperview() }
-                      self.layer?.isHidden = true
+                      self.layer?.subviews.forEach { view in
+                          if view === self.composerGlass { view.isHidden = !(keepComposer && self.composer != nil) }
+                          else { view.removeFromSuperview() }
+                      }
+                      self.layer?.isHidden = !(keepComposer && self.composer != nil)
                       call.resolve()
                   }
+              }
+
+              @objc func focusComposer(_ call: CAPPluginCall) {
+                  DispatchQueue.main.async {
+                      self.composerGlass?.isHidden = false
+                      self.layer?.isHidden = false
+                      let shown = self.composer?.becomeFirstResponder() ?? false
+                      call.resolve(["shown": shown])
+                  }
+              }
+
+              @objc func blurComposer(_ call: CAPPluginCall) {
+                  DispatchQueue.main.async {
+                      self.composer?.resignFirstResponder()
+                      call.resolve()
+                  }
+              }
+
+              @objc func destroy(_ call: CAPPluginCall) {
+                  DispatchQueue.main.async {
+                      self.composer?.resignFirstResponder()
+                      self.composer?.delegate = nil
+                      self.layer?.removeFromSuperview()
+                      self.layer = nil
+                      self.composerGlass = nil
+                      self.composer = nil
+                      self.placeholder = nil
+                      call.resolve()
+                  }
+              }
+
+              public func textViewDidBeginEditing(_ textView: UITextView) { tell("focus") }
+              public func textViewDidEndEditing(_ textView: UITextView) { tell("blur") }
+              public func textViewDidChange(_ textView: UITextView) {
+                  placeholder?.isHidden = !textView.text.isEmpty
+                  tell("change", value: textView.text)
+              }
+              public func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+                  if composerSingle && text == "\n" {
+                      textView.resignFirstResponder()
+                      return false
+                  }
+                  return (textView.text as NSString).length - range.length + (text as NSString).length <= composerLimit
               }
           }
 
