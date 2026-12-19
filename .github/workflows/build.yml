@@ -537,7 +537,9 @@ jobs:
                               let glass: UIVisualEffectView
                               if let existing = self.piecesByID[id] { glass = existing }
                               else {
-                                  glass = UIVisualEffectView(effect: UIGlassEffect())
+                                  // A large menu in the frosted style looks solid on a dark chat: the page asks for the clear one there.
+                                  let clear = (piece["style"] as? String) == "clear"
+                                  glass = UIVisualEffectView(effect: clear ? UIGlassEffect(style: .clear) : UIGlassEffect())
                                   self.piecesByID[id] = glass
                                   layer.addSubview(glass)
                               }
