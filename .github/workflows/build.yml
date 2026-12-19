@@ -21,7 +21,7 @@ env:
 jobs:
   ipa:
     # Apple's newest tools: the real glass tab bar only appears in an app built with the iOS 26 kit
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
       - uses: actions/setup-node@v4
@@ -353,6 +353,13 @@ jobs:
                   return UIColor(red: CGFloat((hex >> 16) & 0xff) / 255, green: CGFloat((hex >> 8) & 0xff) / 255, blue: CGFloat(hex & 0xff) / 255, alpha: 1)
               }
 
+              /// A panel grows out of the corner of the screen it sits by, the way a menu grows out of its button.
+              private static func grown(_ frame: CGRect, in bounds: CGRect, scale: CGFloat) -> CGAffineTransform {
+                  let ax = frame.midX < bounds.midX - 1 ? frame.minX : (frame.midX > bounds.midX + 1 ? frame.maxX : frame.midX)
+                  let ay = frame.midY < bounds.midY ? frame.minY : frame.maxY
+                  return CGAffineTransform(translationX: (ax - frame.midX) * (1 - scale), y: (ay - frame.midY) * (1 - scale)).scaledBy(x: scale, y: scale)
+              }
+
               private static func weight(_ value: CGFloat) -> UIFont.Weight {
                   if value >= 700 { return .bold }
                   if value >= 600 { return .semibold }
@@ -539,11 +546,17 @@ jobs:
                               if motion { self.animatedIDs.insert(id) } else { self.animatedIDs.remove(id) }
                               let glass: UIVisualEffectView
                               let fresh = self.piecesByID[id] == nil
+                              var entering: UIGlassEffect? = nil
                               if let existing = self.piecesByID[id] { glass = existing }
                               else {
                                   // A large menu in the frosted style looks solid on a dark chat: the page asks for the clear one there.
                                   let clear = (piece["style"] as? String) == "clear"
-                                  glass = UIVisualEffectView(effect: clear ? UIGlassEffect(style: .clear) : UIGlassEffect())
+                                  let effect = clear ? UIGlassEffect(style: .clear) : UIGlassEffect()
+                                  // The panel's own shade is part of the material, so nothing dark is ever painted under it first.
+                                  if piece["tint"] is String { effect.tintColor = GlassPiecesPlugin.color(piece["tint"]).withAlphaComponent(piece["tintAlpha"] == nil ? 0.6 : GlassPiecesPlugin.num(piece["tintAlpha"])) }
+                                  // Apple's material does not draw while its view is part-faded: it is brought in by handing it over inside the animation.
+                                  glass = UIVisualEffectView(effect: motion ? nil : effect)
+                                  if motion { entering = effect }
                                   self.piecesByID[id] = glass
                                   layer.addSubview(glass)
                               }
@@ -563,9 +576,14 @@ jobs:
                               }
                               GlassPiecesPlugin.cutouts(glass, piece: piece, box: box)
                               // Fade the retained material in place, never move it away from the web hit targets.
-                              if fresh && motion {
-                                  glass.alpha = 0
-                                  UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) { glass.alpha = 1 }
+                              if fresh, let effect = entering {
+                                  glass.transform = GlassPiecesPlugin.grown(frame, in: layer.bounds, scale: 0.86)
+                                  glass.contentView.alpha = 0
+                                  UIView.animate(withDuration: 0.36, delay: 0, usingSpringWithDamping: 0.84, initialSpringVelocity: 0, options: [.allowUserInteraction]) {
+                                      glass.effect = effect
+                                      glass.transform = .identity
+                                      glass.contentView.alpha = 1
+                                  }
                               }
                               drawn += 1
                           }
@@ -574,13 +592,14 @@ jobs:
                       for id in Array(self.piecesByID.keys) where !kept.contains(id) {
                           let old = self.piecesByID.removeValue(forKey: id)
                           if self.animatedIDs.remove(id) != nil, !UIAccessibility.isReduceMotionEnabled, let old = old {
-                              UIView.animate(withDuration: 0.10, delay: 0, options: [.beginFromCurrentState, .curveEaseIn, .allowUserInteraction], animations: { old.alpha = 0 }, completion: { _ in old.removeFromSuperview() })
+                              let away = GlassPiecesPlugin.grown(old.frame, in: layer.bounds, scale: 0.94)
+                          UIView.animate(withDuration: 0.16, delay: 0, options: [.beginFromCurrentState, .curveEaseIn, .allowUserInteraction], animations: { old.effect = nil; old.contentView.alpha = 0; old.transform = away }, completion: { _ in old.removeFromSuperview() })
                           } else { old?.removeFromSuperview() }
                           self.decorationByID.removeValue(forKey: id)
                       }
                       if !hasComposer { self.composerGlass?.isHidden = true }
                       layer.isHidden = drawn == 0
-                      call.resolve(["shown": drawn > 0, "composer": hasComposer])
+                      call.resolve(["shown": drawn > 0, "composer": hasComposer, "grow": true])
                   }
               }
 
