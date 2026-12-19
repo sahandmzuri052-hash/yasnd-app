@@ -21,7 +21,7 @@ env:
 jobs:
   ipa:
     # Apple's newest tools: the real glass tab bar only appears in an app built with the iOS 26 kit
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/setup-node@v4
@@ -322,6 +322,7 @@ jobs:
               private var layer: GlassPiecesPassView?
               private var piecesByID: [String: UIVisualEffectView] = [:]
               private var decorationByID: [String: Data] = [:]
+              private var animatedIDs = Set<String>()
               private var composerGlass: UIVisualEffectView?
               private var composer: UITextView?
               private var placeholder: UILabel?
@@ -534,7 +535,10 @@ jobs:
                           if #available(iOS 26.0, *) {
                               guard let id = piece["id"] as? String else { continue }
                               kept.insert(id)
+                              let motion = (piece["motion"] as? Bool == true) && !UIAccessibility.isReduceMotionEnabled
+                              if motion { self.animatedIDs.insert(id) } else { self.animatedIDs.remove(id) }
                               let glass: UIVisualEffectView
+                              let fresh = self.piecesByID[id] == nil
                               if let existing = self.piecesByID[id] { glass = existing }
                               else {
                                   // A large menu in the frosted style looks solid on a dark chat: the page asks for the clear one there.
@@ -547,6 +551,8 @@ jobs:
                               glass.isUserInteractionEnabled = false
                               glass.layer.cornerRadius = min(GlassPiecesPlugin.num(piece["radius"]), frame.height / 2)
                               glass.layer.cornerCurve = .continuous
+                              glass.layer.borderWidth = piece["edge"] as? Bool == true ? 0.5 : 0
+                              glass.layer.borderColor = UIColor.white.withAlphaComponent(0.26).cgColor
                               glass.clipsToBounds = true
                               let decoration: [String: Any] = ["icons": piece["icons"] ?? [], "texts": piece["texts"] ?? [], "x": box.minX, "y": box.minY]
                               let stamp = try? JSONSerialization.data(withJSONObject: decoration, options: [.sortedKeys])
@@ -556,12 +562,20 @@ jobs:
                                   self.decorationByID[id] = stamp
                               }
                               GlassPiecesPlugin.cutouts(glass, piece: piece, box: box)
+                              // Fade the retained material in place, never move it away from the web hit targets.
+                              if fresh && motion {
+                                  glass.alpha = 0
+                                  UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseOut, .allowUserInteraction]) { glass.alpha = 1 }
+                              }
                               drawn += 1
                           }
                           #endif
                       }
                       for id in Array(self.piecesByID.keys) where !kept.contains(id) {
-                          self.piecesByID.removeValue(forKey: id)?.removeFromSuperview()
+                          let old = self.piecesByID.removeValue(forKey: id)
+                          if self.animatedIDs.remove(id) != nil, !UIAccessibility.isReduceMotionEnabled, let old = old {
+                              UIView.animate(withDuration: 0.10, delay: 0, options: [.beginFromCurrentState, .curveEaseIn, .allowUserInteraction], animations: { old.alpha = 0 }, completion: { _ in old.removeFromSuperview() })
+                          } else { old?.removeFromSuperview() }
                           self.decorationByID.removeValue(forKey: id)
                       }
                       if !hasComposer { self.composerGlass?.isHidden = true }
@@ -587,6 +601,7 @@ jobs:
                   let keepComposer = call.getBool("keepComposer") ?? false
                   DispatchQueue.main.async {
                       self.piecesByID.removeAll()
+                      self.animatedIDs.removeAll()
                       self.decorationByID.removeAll()
                       self.layer?.subviews.forEach { view in
                           if view === self.composerGlass { view.isHidden = !(keepComposer && self.composer != nil) }
