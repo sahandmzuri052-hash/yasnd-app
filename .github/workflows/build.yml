@@ -291,15 +291,15 @@ jobs:
 
           /// The glass overlay passes every touch to the page except a touch on its native message field.
           final class GlassPiecesPassView: UIView {
+              weak var field: UITextView?
+              var touched: (() -> Void)?
               override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-                  let hit = super.hitTest(point, with: event)
-                  // A touch on the field can land on a view inside it (its text canvas or caret), not the field itself.
-                  var view = hit
-                  while let now = view {
-                      if now is UITextView { return now }
-                      view = now.superview
-                  }
-                  return nil
+                  guard !isHidden, alpha > 0.01, let field = field, !field.isHidden, field.superview != nil else { return nil }
+                  let inside = field.convert(point, from: self)
+                  guard field.bounds.contains(inside) else { return nil }
+                  touched?()
+                  // The field's own answer (its text canvas, caret or selection handles) is what UIKit expects to get.
+                  return field.hitTest(inside, with: event) ?? field
               }
           }
 
@@ -316,6 +316,8 @@ jobs:
                   CAPPluginMethod(name: "clear", returnType: CAPPluginReturnPromise),
                   CAPPluginMethod(name: "focusComposer", returnType: CAPPluginReturnPromise),
                   CAPPluginMethod(name: "blurComposer", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "dropComposer", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "composerState", returnType: CAPPluginReturnPromise),
                   CAPPluginMethod(name: "destroy", returnType: CAPPluginReturnPromise)
               ]
 
@@ -328,6 +330,10 @@ jobs:
               private var placeholder: UILabel?
               private var composerLimit = 4000
               private var composerSingle = false
+              /// The page's last own change to the words (a sent message cleared, a draft restored). Typing never changes it.
+              private var composerEpoch: Double = -1
+              private var touchedAt: TimeInterval = 0
+              private var darkGlass = true
 
               private func glassAvailable() -> Bool {
                   #if compiler(>=6.2)
@@ -370,9 +376,27 @@ jobs:
               /// Text stays on this phone: the native field hands it straight back to the page's existing locked draft.
               private func tell(_ event: String, value: String = "") {
                   guard let web = bridge?.webView,
-                        let data = try? JSONSerialization.data(withJSONObject: ["event": event, "value": value]),
+                        let data = try? JSONSerialization.data(withJSONObject: ["event": event, "value": value, "epoch": composerEpoch]),
                         let json = String(data: data, encoding: .utf8) else { return }
                   web.evaluateJavaScript("window.dispatchEvent(new CustomEvent('yasnd:native-composer',{detail:\(json)}))")
+              }
+
+              /// A finger on the field: the page hears of it, and the keyboard is asked for even if the field's own tap did not.
+              private func fieldTouched() {
+                  let now = ProcessInfo.processInfo.systemUptime
+                  if now - touchedAt < 0.4 { return }
+                  touchedAt = now
+                  tell("tap")
+                  DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                      guard let field = self?.composer, !field.isHidden, field.window != nil, !field.isFirstResponder else { return }
+                      field.becomeFirstResponder()
+                  }
+              }
+
+              private func setComposerHidden(_ hidden: Bool) {
+                  composerGlass?.isHidden = hidden
+                  composer?.isHidden = hidden
+                  placeholder?.isHidden = hidden || !(composer?.text.isEmpty ?? true)
               }
 
               /// A game or a row of emoji stays sharp inside a clear hole; Apple's glass remains around it.
@@ -419,8 +443,9 @@ jobs:
                   }
               }
 
+              /// The typing pill: Apple's glass underneath, and above it the iPhone's own text field, which alone takes touches.
               @discardableResult
-              private func updateComposer(_ piece: [String: Any], web: UIView, layer: UIView) -> Bool {
+              private func updateComposer(_ piece: [String: Any], web: UIView, layer: GlassPiecesPassView) -> Bool {
                   #if compiler(>=6.2)
                   if #available(iOS 26.0, *) {
                       guard let input = piece["input"] as? [String: Any] else { return false }
@@ -429,21 +454,14 @@ jobs:
                       let glass: UIVisualEffectView
                       if let existing = composerGlass { glass = existing }
                       else {
-                          glass = UIVisualEffectView(effect: UIGlassEffect(style: .clear))
-                          glass.isUserInteractionEnabled = true
+                          let clear = (piece["style"] as? String) == "clear"
+                          glass = UIVisualEffectView(effect: clear ? UIGlassEffect(style: .clear) : UIGlassEffect())
+                          glass.isUserInteractionEnabled = false
                           glass.layer.cornerCurve = .continuous
                           glass.clipsToBounds = true
                           composerGlass = glass
                       }
-                      glass.frame = layer.convert(box, from: web)
-                      glass.isHidden = false
-                      glass.layer.cornerRadius = min(GlassPiecesPlugin.num(piece["radius"]), glass.frame.height / 2)
-                      glass.layer.borderWidth = 0.5
-                      glass.layer.borderColor = UIColor.white.withAlphaComponent(0.22).cgColor
-                      glass.contentView.subviews.forEach { view in
-                          if view !== composer && view !== placeholder { view.removeFromSuperview() }
-                      }
-
+                      let frame = layer.convert(box, from: web)
                       let font = UIFont.systemFont(ofSize: max(8, GlassPiecesPlugin.num(input["pt"])))
                       let ink = GlassPiecesPlugin.color(input["color"])
                       let line = max(12, GlassPiecesPlugin.num(input["line"]))
@@ -460,29 +478,13 @@ jobs:
                           field.returnKeyType = .default
                           field.keyboardDismissMode = .none
                           field.showsVerticalScrollIndicator = false
+                          field.showsHorizontalScrollIndicator = false
                           field.alwaysBounceVertical = false
+                          field.contentInsetAdjustmentBehavior = .never
                           field.textContainer.lineFragmentPadding = 0
                           field.textContainer.widthTracksTextView = true
                           composer = field
                       }
-                      field.font = font
-                      field.textColor = ink
-                      field.accessibilityLabel = (input["label"] as? String) ?? "Message"
-                      field.textContainerInset = UIEdgeInsets(top: GlassPiecesPlugin.num(input["top"]), left: GlassPiecesPlugin.num(input["left"]), bottom: GlassPiecesPlugin.num(input["bottom"]), right: GlassPiecesPlugin.num(input["right"]))
-                      let paragraph = NSMutableParagraphStyle()
-                      paragraph.minimumLineHeight = line
-                      paragraph.maximumLineHeight = line
-                      field.typingAttributes = [.font: font, .foregroundColor: ink, .paragraphStyle: paragraph]
-                      field.frame = CGRect(x: GlassPiecesPlugin.num(input["x"]) - box.minX, y: GlassPiecesPlugin.num(input["y"]) - box.minY, width: GlassPiecesPlugin.num(input["w"]), height: GlassPiecesPlugin.num(input["h"]))
-                      composerLimit = max(1, Int(GlassPiecesPlugin.num(input["maxLength"])))
-                      composerSingle = (input["single"] as? Bool) ?? false
-                      field.returnKeyType = composerSingle ? .search : .default
-                      let value = (input["value"] as? String) ?? ""
-                      if field.text != value && field.markedTextRange == nil {
-                          field.text = value
-                          field.selectedRange = NSRange(location: (value as NSString).length, length: 0)
-                      }
-
                       let hint: UILabel
                       if let existing = placeholder { hint = existing }
                       else {
@@ -490,15 +492,50 @@ jobs:
                           hint.isUserInteractionEnabled = false
                           placeholder = hint
                       }
+                      layer.field = field
+                      layer.touched = { [weak self] in self?.fieldTouched() }
+                      let inset = UIEdgeInsets(top: GlassPiecesPlugin.num(input["top"]), left: GlassPiecesPlugin.num(input["left"]), bottom: GlassPiecesPlugin.num(input["bottom"]), right: GlassPiecesPlugin.num(input["right"]))
+                      let at = layer.convert(CGRect(x: GlassPiecesPlugin.num(input["x"]), y: GlassPiecesPlugin.num(input["y"]), width: GlassPiecesPlugin.num(input["w"]), height: GlassPiecesPlugin.num(input["h"])), from: web)
+                      let paragraph = NSMutableParagraphStyle()
+                      paragraph.minimumLineHeight = line
+                      paragraph.maximumLineHeight = line
+                      UIView.performWithoutAnimation {
+                          glass.frame = frame
+                          glass.layer.cornerRadius = min(GlassPiecesPlugin.num(piece["radius"]), frame.height / 2)
+                          glass.layer.borderWidth = piece["edge"] as? Bool == true ? 0.5 : 0
+                          glass.layer.borderColor = UIColor.white.withAlphaComponent(0.26).cgColor
+                          if field.frame != at { field.frame = at }
+                          if field.textContainerInset != inset { field.textContainerInset = inset }
+                          hint.frame = CGRect(x: at.minX + inset.left, y: at.minY + inset.top, width: max(0, at.width - inset.left - inset.right), height: line)
+                      }
+                      field.font = font
+                      field.textColor = ink
+                      if input["caret"] is String { field.tintColor = GlassPiecesPlugin.color(input["caret"]) }
+                      field.keyboardAppearance = darkGlass ? .dark : .light
+                      field.accessibilityLabel = (input["label"] as? String) ?? "Message"
+                      field.typingAttributes = [.font: font, .foregroundColor: ink, .paragraphStyle: paragraph]
+                      composerLimit = max(1, Int(GlassPiecesPlugin.num(input["maxLength"])))
+                      composerSingle = (input["single"] as? Bool) ?? false
+                      field.returnKeyType = composerSingle ? .search : .default
+                      // What is typed here is the truth. The page's words are taken only when the page itself changed them
+                      // (a message was sent, a draft came back): an older echo of the typing must never undo a newer letter.
+                      let epoch = Double(GlassPiecesPlugin.num(input["epoch"]))
+                      if epoch != composerEpoch {
+                          composerEpoch = epoch
+                          let value = (input["value"] as? String) ?? ""
+                          if field.text != value {
+                              field.attributedText = NSAttributedString(string: value, attributes: [.font: font, .foregroundColor: ink, .paragraphStyle: paragraph])
+                              field.selectedRange = NSRange(location: (value as NSString).length, length: 0)
+                              field.typingAttributes = [.font: font, .foregroundColor: ink, .paragraphStyle: paragraph]
+                          }
+                      }
                       hint.text = (input["placeholder"] as? String) ?? "Message"
                       hint.font = font
                       hint.textColor = GlassPiecesPlugin.color(input["placeholderColor"])
-                      hint.isHidden = !value.isEmpty
-                      hint.frame = CGRect(x: field.frame.minX + field.textContainerInset.left, y: field.frame.minY + field.textContainerInset.top, width: max(0, field.frame.width - field.textContainerInset.left - field.textContainerInset.right), height: line)
-                      GlassPiecesPlugin.decorate(glass, piece: piece, box: box)
-                      if hint.superview !== glass.contentView { glass.contentView.addSubview(hint) }
-                      if field.superview !== glass.contentView { glass.contentView.addSubview(field) }
-                      if glass.superview == nil { layer.addSubview(glass) }
+                      if glass.superview !== layer { layer.addSubview(glass) }
+                      if hint.superview !== layer { layer.addSubview(hint) }
+                      if field.superview !== layer { layer.addSubview(field) }
+                      setComposerHidden(false)
                       return true
                   }
                   #endif
@@ -506,7 +543,8 @@ jobs:
               }
 
               @objc func capabilities(_ call: CAPPluginCall) {
-                  call.resolve(["composer": glassAvailable(), "composerRow": glassAvailable()])
+                  // "field" names this text field's version: the page hands its typing pill only to one it knows.
+                  call.resolve(["composer": glassAvailable(), "composerRow": glassAvailable(), "field": glassAvailable() ? 2 : 0])
               }
 
               @objc func place(_ call: CAPPluginCall) {
@@ -527,6 +565,7 @@ jobs:
                       }
                       layer.frame = host.view.bounds
                       layer.overrideUserInterfaceStyle = dark ? .dark : .light
+                      self.darkGlass = dark
                       // Keep the material alive across status updates and viewport movement.
                       // Recreating UIGlassEffect on each place restarts its visual settling.
                       var kept = Set<String>()
@@ -599,8 +638,14 @@ jobs:
                           } else { old?.removeFromSuperview() }
                           self.decorationByID.removeValue(forKey: id)
                       }
-                      if !hasComposer { self.composerGlass?.isHidden = true }
-                      layer.isHidden = drawn == 0
+                      // A field being typed in is never taken away by a redraw: only the page's clear word (dropComposer) does that.
+                      let typing = self.composer?.isFirstResponder == true
+                      if !hasComposer && !typing { self.setComposerHidden(true) }
+                      if let field = self.composer, !field.isHidden {
+                          if let hint = self.placeholder { layer.bringSubviewToFront(hint) }
+                          layer.bringSubviewToFront(field)
+                      }
+                      layer.isHidden = drawn == 0 && !typing
                       call.resolve(["shown": drawn > 0, "composer": hasComposer, "grow": true])
                   }
               }
@@ -624,20 +669,26 @@ jobs:
                       self.piecesByID.removeAll()
                       self.animatedIDs.removeAll()
                       self.decorationByID.removeAll()
+                      let keep = self.composer != nil && (keepComposer || self.composer?.isFirstResponder == true)
                       self.layer?.subviews.forEach { view in
-                          if view === self.composerGlass { view.isHidden = !(keepComposer && self.composer != nil) }
-                          else { view.removeFromSuperview() }
+                          if view === self.composerGlass || view === self.composer || view === self.placeholder { return }
+                          view.removeFromSuperview()
                       }
-                      self.layer?.isHidden = !(keepComposer && self.composer != nil)
+                      self.setComposerHidden(!keep)
+                      self.layer?.isHidden = !keep
                       call.resolve()
                   }
               }
 
               @objc func focusComposer(_ call: CAPPluginCall) {
                   DispatchQueue.main.async {
-                      self.composerGlass?.isHidden = false
+                      guard let field = self.composer, field.window != nil else {
+                          call.resolve(["shown": false])
+                          return
+                      }
+                      self.setComposerHidden(false)
                       self.layer?.isHidden = false
-                      let shown = self.composer?.becomeFirstResponder() ?? false
+                      let shown = field.isFirstResponder || field.becomeFirstResponder()
                       call.resolve(["shown": shown])
                   }
               }
@@ -646,6 +697,24 @@ jobs:
                   DispatchQueue.main.async {
                       self.composer?.resignFirstResponder()
                       call.resolve()
+                  }
+              }
+
+              /// The page takes its typing pill back: the keyboard goes and the field with it.
+              @objc func dropComposer(_ call: CAPPluginCall) {
+                  DispatchQueue.main.async {
+                      self.composer?.resignFirstResponder()
+                      self.setComposerHidden(true)
+                      if self.piecesByID.isEmpty { self.layer?.isHidden = true }
+                      call.resolve()
+                  }
+              }
+
+              /// Whether the field really holds the keyboard, so the page can go back to its own box when it does not.
+              @objc func composerState(_ call: CAPPluginCall) {
+                  DispatchQueue.main.async {
+                      let field = self.composer
+                      call.resolve(["first": field?.isFirstResponder ?? false, "there": field != nil, "hidden": field?.isHidden ?? true, "window": field?.window != nil, "layer": !(self.layer?.isHidden ?? true)])
                   }
               }
 
@@ -659,6 +728,7 @@ jobs:
                       self.decorationByID.removeAll()
                       self.composerGlass = nil
                       self.composer = nil
+                      self.composerEpoch = -1
                       self.placeholder = nil
                       call.resolve()
                   }
