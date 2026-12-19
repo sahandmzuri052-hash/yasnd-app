@@ -296,7 +296,7 @@ jobs:
                   // A touch on the field can land on a view inside it (its text canvas or caret), not the field itself.
                   var view = hit
                   while let now = view {
-                      if now is UITextView { return hit }
+                      if now is UITextView { return now }
                       view = now.superview
                   }
                   return nil
@@ -429,7 +429,7 @@ jobs:
                       let glass: UIVisualEffectView
                       if let existing = composerGlass { glass = existing }
                       else {
-                          glass = UIVisualEffectView(effect: UIGlassEffect())
+                          glass = UIVisualEffectView(effect: UIGlassEffect(style: .clear))
                           glass.isUserInteractionEnabled = true
                           glass.layer.cornerCurve = .continuous
                           glass.clipsToBounds = true
@@ -438,6 +438,8 @@ jobs:
                       glass.frame = layer.convert(box, from: web)
                       glass.isHidden = false
                       glass.layer.cornerRadius = min(GlassPiecesPlugin.num(piece["radius"]), glass.frame.height / 2)
+                      glass.layer.borderWidth = 0.5
+                      glass.layer.borderColor = UIColor.white.withAlphaComponent(0.22).cgColor
                       glass.contentView.subviews.forEach { view in
                           if view !== composer && view !== placeholder { view.removeFromSuperview() }
                       }
@@ -476,7 +478,7 @@ jobs:
                       composerSingle = (input["single"] as? Bool) ?? false
                       field.returnKeyType = composerSingle ? .search : .default
                       let value = (input["value"] as? String) ?? ""
-                      if field.text != value {
+                      if field.text != value && field.markedTextRange == nil {
                           field.text = value
                           field.selectedRange = NSRange(location: (value as NSString).length, length: 0)
                       }
@@ -494,8 +496,8 @@ jobs:
                       hint.isHidden = !value.isEmpty
                       hint.frame = CGRect(x: field.frame.minX + field.textContainerInset.left, y: field.frame.minY + field.textContainerInset.top, width: max(0, field.frame.width - field.textContainerInset.left - field.textContainerInset.right), height: line)
                       GlassPiecesPlugin.decorate(glass, piece: piece, box: box)
-                      glass.contentView.addSubview(hint)
-                      glass.contentView.addSubview(field)
+                      if hint.superview !== glass.contentView { glass.contentView.addSubview(hint) }
+                      if field.superview !== glass.contentView { glass.contentView.addSubview(field) }
                       if glass.superview == nil { layer.addSubview(glass) }
                       return true
                   }
@@ -504,7 +506,7 @@ jobs:
               }
 
               @objc func capabilities(_ call: CAPPluginCall) {
-                  call.resolve(["composer": glassAvailable()])
+                  call.resolve(["composer": glassAvailable(), "composerRow": glassAvailable()])
               }
 
               @objc func place(_ call: CAPPluginCall) {
