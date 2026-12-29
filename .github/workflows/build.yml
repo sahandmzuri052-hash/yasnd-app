@@ -284,6 +284,7 @@ jobs:
                   bridge?.registerPluginInstance(GlassTabsPlugin())
                   GlassExtras.register(bridge)
                   AppExtras.register(bridge)
+                  AppMore.register(bridge)
               }
           }
           SWIFT
@@ -1140,12 +1141,984 @@ jobs:
               }
           }
           SWIFT
+          # The larger iPhone abilities: the app's own live camera (real lenses, smooth zoom, hold to record) and uploads
+          # that iPhone keeps going after the app is left. Again a file of its own: should it not build, it alone is
+          # left out and everything above stays.
+          cat > $APPDIR/AppMore.swift <<'SWIFT'
+          import UIKit
+          import Capacitor
+          import AVFoundation
+
+          /// Uploads that iPhone itself keeps going after the app is left. The page hands over a file of already locked bytes;
+          /// this only sends them where it is told and remembers how far each one got.
+          final class AppUploads: NSObject, URLSessionTaskDelegate {
+              static let shared = AppUploads()
+              static let name = "com.yasnd.app.uploads"
+              static let key = "yasnd.uploads"
+
+              var wake: (() -> Void)?
+              private let lock = NSLock()
+              private var live: [String: [String: Any]] = [:]
+              private var session: URLSession?
+
+              override init() {
+                  super.init()
+                  let saved = UserDefaults.standard.dictionary(forKey: AppUploads.key) ?? [:]
+                  let now = Date().timeIntervalSince1970
+                  for (id, value) in saved {
+                      guard let entry = value as? [String: Any] else { continue }
+                      let at = (entry["at"] as? NSNumber)?.doubleValue ?? 0
+                      // Anything older than a day is forgotten, with the file it was sending from.
+                      if now - at > 86_400 {
+                          if let path = entry["file"] as? String { try? FileManager.default.removeItem(atPath: path) }
+                          continue
+                      }
+                      live[id] = entry
+                  }
+                  let config = URLSessionConfiguration.background(withIdentifier: AppUploads.name)
+                  config.sessionSendsLaunchEvents = true
+                  config.isDiscretionary = false
+                  config.allowsCellularAccess = true
+                  config.timeoutIntervalForResource = 6 * 3600
+                  session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+              }
+
+              /// Called with the lock held.
+              private func save() { UserDefaults.standard.set(live, forKey: AppUploads.key) }
+
+              func begin(id: String, url: URL, headers: [String: String], file: URL) -> Bool {
+                  guard let session = session,
+                        let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+                        let size = (attrs[.size] as? NSNumber)?.int64Value, size > 0 else { return false }
+                  var request = URLRequest(url: url)
+                  request.httpMethod = "PATCH"
+                  for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
+                  let task = session.uploadTask(with: request, fromFile: file)
+                  task.taskDescription = id
+                  lock.lock()
+                  live[id] = ["state": "going", "sent": NSNumber(value: 0), "total": NSNumber(value: size), "status": NSNumber(value: 0), "file": file.path, "at": NSNumber(value: Date().timeIntervalSince1970)]
+                  save()
+                  lock.unlock()
+                  task.resume()
+                  return true
+              }
+
+              func state(_ id: String) -> [String: Any] {
+                  lock.lock()
+                  defer { lock.unlock() }
+                  guard let entry = live[id] else { return ["state": "none", "sent": 0, "total": 0, "status": 0] }
+                  return [
+                      "state": (entry["state"] as? String) ?? "none",
+                      "sent": (entry["sent"] as? NSNumber)?.doubleValue ?? 0,
+                      "total": (entry["total"] as? NSNumber)?.doubleValue ?? 0,
+                      "status": (entry["status"] as? NSNumber)?.intValue ?? 0
+                  ]
+              }
+
+              func cancel(_ id: String) {
+                  lock.lock()
+                  if let path = live[id]?["file"] as? String { try? FileManager.default.removeItem(atPath: path) }
+                  live[id] = nil
+                  save()
+                  lock.unlock()
+                  session?.getAllTasks { tasks in
+                      for task in tasks where task.taskDescription == id { task.cancel() }
+                  }
+              }
+
+              func urlSession(_ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64, totalBytesSent: Int64, totalBytesExpectedToSend: Int64) {
+                  guard let id = task.taskDescription else { return }
+                  lock.lock()
+                  if var entry = live[id], (entry["state"] as? String) == "going" {
+                      entry["sent"] = NSNumber(value: totalBytesSent)
+                      live[id] = entry
+                  }
+                  lock.unlock()
+              }
+
+              func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+                  guard let id = task.taskDescription else { return }
+                  let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+                  lock.lock()
+                  if var entry = live[id] {
+                      let good = error == nil && (status == 204 || status == 200)
+                      entry["state"] = good ? "done" : "failed"
+                      entry["status"] = NSNumber(value: status)
+                      if good, let total = entry["total"] { entry["sent"] = total }
+                      if let path = entry["file"] as? String { try? FileManager.default.removeItem(atPath: path) }
+                      entry.removeValue(forKey: "file")
+                      live[id] = entry
+                      save()
+                  }
+                  lock.unlock()
+              }
+
+              func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+                  DispatchQueue.main.async {
+                      let done = self.wake
+                      self.wake = nil
+                      done?()
+                  }
+              }
+          }
+
+          extension AppDelegate {
+              /// iPhone woke the app to say an upload it was carrying has ended.
+              @objc(application:handleEventsForBackgroundURLSession:completionHandler:)
+              func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String, completionHandler: @escaping () -> Void) {
+                  if identifier == AppUploads.name {
+                      AppUploads.shared.wake = completionHandler
+                  } else {
+                      completionHandler()
+                  }
+              }
+          }
+
+          /// The round button that takes a photo on a tap and records while it is held.
+          final class ShutterView: UIView {
+              private let ring = CAShapeLayer()
+              private let arc = CAShapeLayer()
+              private let dot = UIView()
+              private var recordingNow = false
+              private var lockedNow = false
+
+              override init(frame: CGRect) {
+                  super.init(frame: frame)
+                  isUserInteractionEnabled = true
+                  ring.fillColor = UIColor.clear.cgColor
+                  ring.strokeColor = UIColor.white.cgColor
+                  ring.lineWidth = 5
+                  layer.addSublayer(ring)
+                  arc.fillColor = UIColor.clear.cgColor
+                  arc.strokeColor = UIColor.systemRed.cgColor
+                  arc.lineWidth = 5
+                  arc.lineCap = .round
+                  arc.strokeEnd = 0
+                  layer.addSublayer(arc)
+                  dot.backgroundColor = UIColor.white
+                  dot.isUserInteractionEnabled = false
+                  addSubview(dot)
+              }
+
+              required init?(coder: NSCoder) { fatalError("not used") }
+
+              override func layoutSubviews() {
+                  super.layoutSubviews()
+                  let radius = min(bounds.width, bounds.height) / 2 - 3
+                  let centre = CGPoint(x: bounds.midX, y: bounds.midY)
+                  let path = UIBezierPath(arcCenter: centre, radius: radius, startAngle: -CGFloat.pi / 2, endAngle: CGFloat.pi * 1.5, clockwise: true)
+                  ring.path = path.cgPath
+                  arc.path = path.cgPath
+                  ring.frame = bounds
+                  arc.frame = bounds
+                  place(recording: recordingNow, locked: lockedNow, animated: false)
+              }
+
+              func place(recording: Bool, locked: Bool, animated: Bool) {
+                  recordingNow = recording
+                  lockedNow = locked
+                  let side: CGFloat = recording ? (locked ? 28 : 34) : bounds.width - 18
+                  let frame = CGRect(x: bounds.midX - side / 2, y: bounds.midY - side / 2, width: side, height: side)
+                  let change = {
+                      self.dot.frame = frame
+                      self.dot.layer.cornerRadius = locked ? 7 : side / 2
+                      self.dot.backgroundColor = recording ? UIColor.systemRed : UIColor.white
+                      self.transform = recording && !locked ? CGAffineTransform(scaleX: 1.18, y: 1.18) : CGAffineTransform.identity
+                  }
+                  if animated { UIView.animate(withDuration: 0.22, delay: 0, usingSpringWithDamping: 0.8, initialSpringVelocity: 0, options: [.beginFromCurrentState], animations: change, completion: nil) } else { change() }
+              }
+
+              func run(seconds: Double) {
+                  arc.removeAllAnimations()
+                  let fill = CABasicAnimation(keyPath: "strokeEnd")
+                  fill.fromValue = 0
+                  fill.toValue = 1
+                  fill.duration = seconds
+                  fill.isRemovedOnCompletion = false
+                  fill.fillMode = .forwards
+                  arc.add(fill, forKey: "fill")
+              }
+
+              func rest() {
+                  arc.removeAllAnimations()
+                  arc.strokeEnd = 0
+              }
+          }
+
+          /// The app's own camera screen: the iPhone's real lenses with smooth zoom, a tap for a photo and a hold for a video.
+          /// It only takes the picture; the chat's own screen previews, edits and sends it.
+          final class LiveCamera: UIViewController, AVCapturePhotoCaptureDelegate, AVCaptureFileOutputRecordingDelegate {
+              var done: (([String: Any]) -> Void)?
+              var front = false
+              var maxSeconds: Double = 180
+              var bits = 5_000_000
+
+              private let session = AVCaptureSession()
+              private let queue = DispatchQueue(label: "yasnd.camera")
+              private var input: AVCaptureDeviceInput?
+              private var sound: AVCaptureDeviceInput?
+              private let still = AVCapturePhotoOutput()
+              private let movie = AVCaptureMovieFileOutput()
+              private var preview: AVCaptureVideoPreviewLayer?
+
+              private var base: CGFloat = 1
+              private var stops: [CGFloat] = [1]
+              private var shown: CGFloat = 1
+              private var pinchFrom: CGFloat = 1
+
+              private var flash = false
+              private var grid = false
+              private var timer = 0
+              private var countdown: Timer?
+              private var left = 0
+              private var busy = false
+              private var finished = false
+              private var recording = false
+              private var locked = false
+              private var dropped = false
+              private var cancelling = false
+              private var endsLock = false
+              private var began: Date?
+              private var holdTimer: Timer?
+              private var clockTimer: Timer?
+              private var holdStart = CGPoint.zero
+              private var holdZoom: CGFloat = 1
+
+              private let host = UIView()
+              private let lines = CAShapeLayer()
+              private let shutter = ShutterView(frame: CGRect(x: 0, y: 0, width: 82, height: 82))
+              private let zoomRow = UIStackView()
+              private let side = UIStackView()
+              private let hint = UILabel()
+              private let clock = UILabel()
+              private let count = UILabel()
+              private let blink = UIView()
+              private let square = UIView()
+              private let lockMark = UIImageView()
+              private var closeButton = UIButton(type: .system)
+              private var libraryButton = UIButton(type: .system)
+              private var flipButton = UIButton(type: .system)
+              private var flashButton = UIButton(type: .system)
+              private var timerButton = UIButton(type: .system)
+              private var gridButton = UIButton(type: .system)
+
+              override var prefersStatusBarHidden: Bool { return true }
+              override var supportedInterfaceOrientations: UIInterfaceOrientationMask { return .portrait }
+              override var prefersHomeIndicatorAutoHidden: Bool { return true }
+
+              // MARK: the screen
+
+              private func symbol(_ name: String, _ size: CGFloat = 19) -> UIImage? {
+                  return UIImage(systemName: name, withConfiguration: UIImage.SymbolConfiguration(pointSize: size, weight: .semibold))
+              }
+
+              private func round(_ name: String, _ label: String, _ action: Selector) -> UIButton {
+                  let button = UIButton(type: .system)
+                  button.setImage(symbol(name), for: .normal)
+                  button.tintColor = UIColor.white
+                  button.backgroundColor = UIColor(white: 0, alpha: 0.32)
+                  button.layer.cornerRadius = 23
+                  button.accessibilityLabel = label
+                  button.translatesAutoresizingMaskIntoConstraints = false
+                  button.widthAnchor.constraint(equalToConstant: 46).isActive = true
+                  button.heightAnchor.constraint(equalToConstant: 46).isActive = true
+                  button.addTarget(self, action: action, for: .touchUpInside)
+                  return button
+              }
+
+              override func viewDidLoad() {
+                  super.viewDidLoad()
+                  view.backgroundColor = UIColor.black
+
+                  host.frame = view.bounds
+                  host.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                  host.backgroundColor = UIColor.black
+                  view.addSubview(host)
+                  let layer = AVCaptureVideoPreviewLayer(session: session)
+                  layer.videoGravity = .resizeAspectFill
+                  layer.frame = host.bounds
+                  host.layer.addSublayer(layer)
+                  preview = layer
+                  lines.strokeColor = UIColor(white: 1, alpha: 0.4).cgColor
+                  lines.fillColor = UIColor.clear.cgColor
+                  lines.lineWidth = 0.6
+                  lines.isHidden = true
+                  host.layer.addSublayer(lines)
+
+                  square.layer.borderColor = UIColor.systemYellow.cgColor
+                  square.layer.borderWidth = 1.5
+                  square.layer.cornerRadius = 8
+                  square.alpha = 0
+                  square.isUserInteractionEnabled = false
+                  square.frame = CGRect(x: 0, y: 0, width: 76, height: 76)
+                  host.addSubview(square)
+
+                  blink.frame = view.bounds
+                  blink.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                  blink.backgroundColor = UIColor.white
+                  blink.alpha = 0
+                  blink.isUserInteractionEnabled = false
+                  view.addSubview(blink)
+
+                  let twice = UITapGestureRecognizer(target: self, action: #selector(turn))
+                  twice.numberOfTapsRequired = 2
+                  host.addGestureRecognizer(twice)
+                  let once = UITapGestureRecognizer(target: self, action: #selector(focus(_:)))
+                  once.require(toFail: twice)
+                  host.addGestureRecognizer(once)
+                  host.addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinch(_:))))
+
+                  let guide = view.safeAreaLayoutGuide
+
+                  closeButton = round("xmark", "Close camera", #selector(close))
+                  view.addSubview(closeButton)
+                  flashButton = round("bolt.slash.fill", "Flash", #selector(toggleFlash))
+                  timerButton = round("timer", "Timer", #selector(nextTimer))
+                  gridButton = round("squareshape.split.3x3", "Framing grid", #selector(toggleGrid))
+                  side.axis = .vertical
+                  side.spacing = 12
+                  side.translatesAutoresizingMaskIntoConstraints = false
+                  side.addArrangedSubview(flashButton)
+                  side.addArrangedSubview(timerButton)
+                  side.addArrangedSubview(gridButton)
+                  view.addSubview(side)
+
+                  clock.translatesAutoresizingMaskIntoConstraints = false
+                  clock.font = UIFont.monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
+                  clock.textColor = UIColor.white
+                  clock.backgroundColor = UIColor.systemRed
+                  clock.textAlignment = .center
+                  clock.layer.cornerRadius = 14
+                  clock.layer.masksToBounds = true
+                  clock.isHidden = true
+                  view.addSubview(clock)
+
+                  shutter.translatesAutoresizingMaskIntoConstraints = false
+                  shutter.accessibilityLabel = "Take photo"
+                  shutter.isAccessibilityElement = true
+                  shutter.accessibilityTraits = .button
+                  view.addSubview(shutter)
+                  let press = UILongPressGestureRecognizer(target: self, action: #selector(pressed(_:)))
+                  press.minimumPressDuration = 0
+                  press.allowableMovement = 10_000
+                  shutter.addGestureRecognizer(press)
+
+                  libraryButton = round("photo.on.rectangle", "Choose from your photos", #selector(library))
+                  view.addSubview(libraryButton)
+                  flipButton = round("arrow.triangle.2.circlepath", "Switch camera", #selector(turn))
+                  view.addSubview(flipButton)
+
+                  lockMark.image = symbol("lock.fill", 17)
+                  lockMark.tintColor = UIColor.white
+                  lockMark.contentMode = .center
+                  lockMark.backgroundColor = UIColor(white: 0, alpha: 0.32)
+                  lockMark.layer.cornerRadius = 23
+                  lockMark.layer.masksToBounds = true
+                  lockMark.translatesAutoresizingMaskIntoConstraints = false
+                  lockMark.isHidden = true
+                  view.addSubview(lockMark)
+
+                  zoomRow.axis = .horizontal
+                  zoomRow.spacing = 6
+                  zoomRow.alignment = .center
+                  zoomRow.translatesAutoresizingMaskIntoConstraints = false
+                  zoomRow.isLayoutMarginsRelativeArrangement = true
+                  zoomRow.layoutMargins = UIEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
+                  zoomRow.backgroundColor = UIColor(white: 0, alpha: 0.32)
+                  zoomRow.layer.cornerRadius = 23
+                  view.addSubview(zoomRow)
+
+                  hint.translatesAutoresizingMaskIntoConstraints = false
+                  hint.font = UIFont.systemFont(ofSize: 13, weight: .medium)
+                  hint.textColor = UIColor.white
+                  hint.textAlignment = .center
+                  hint.layer.shadowColor = UIColor.black.cgColor
+                  hint.layer.shadowOpacity = 0.6
+                  hint.layer.shadowRadius = 3
+                  hint.layer.shadowOffset = CGSize.zero
+                  view.addSubview(hint)
+
+                  count.translatesAutoresizingMaskIntoConstraints = false
+                  count.font = UIFont.systemFont(ofSize: 120, weight: .bold)
+                  count.textColor = UIColor.white
+                  count.textAlignment = .center
+                  count.isHidden = true
+                  view.addSubview(count)
+
+                  NSLayoutConstraint.activate([
+                      closeButton.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 16),
+                      closeButton.topAnchor.constraint(equalTo: guide.topAnchor, constant: 8),
+                      side.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -16),
+                      side.topAnchor.constraint(equalTo: guide.topAnchor, constant: 8),
+                      clock.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                      clock.centerYAnchor.constraint(equalTo: closeButton.centerYAnchor),
+                      clock.widthAnchor.constraint(greaterThanOrEqualToConstant: 72),
+                      clock.heightAnchor.constraint(equalToConstant: 28),
+                      shutter.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                      shutter.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -26),
+                      shutter.widthAnchor.constraint(equalToConstant: 82),
+                      shutter.heightAnchor.constraint(equalToConstant: 82),
+                      libraryButton.centerYAnchor.constraint(equalTo: shutter.centerYAnchor),
+                      libraryButton.trailingAnchor.constraint(equalTo: shutter.leadingAnchor, constant: -44),
+                      flipButton.centerYAnchor.constraint(equalTo: shutter.centerYAnchor),
+                      flipButton.leadingAnchor.constraint(equalTo: shutter.trailingAnchor, constant: 44),
+                      lockMark.centerYAnchor.constraint(equalTo: shutter.centerYAnchor),
+                      lockMark.leadingAnchor.constraint(equalTo: shutter.trailingAnchor, constant: 44),
+                      lockMark.widthAnchor.constraint(equalToConstant: 46),
+                      lockMark.heightAnchor.constraint(equalToConstant: 46),
+                      zoomRow.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                      zoomRow.bottomAnchor.constraint(equalTo: shutter.topAnchor, constant: -22),
+                      hint.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                      hint.bottomAnchor.constraint(equalTo: zoomRow.topAnchor, constant: -12),
+                      hint.leadingAnchor.constraint(greaterThanOrEqualTo: guide.leadingAnchor, constant: 16),
+                      count.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                      count.centerYAnchor.constraint(equalTo: view.centerYAnchor)
+                  ])
+
+                  say("Tap for a photo · hold for a video", stay: 3.5)
+                  queue.async { self.configure() }
+              }
+
+              override func viewDidLayoutSubviews() {
+                  super.viewDidLayoutSubviews()
+                  preview?.frame = host.bounds
+                  let size = host.bounds.size
+                  let path = UIBezierPath()
+                  for part in [CGFloat(1), CGFloat(2)] {
+                      path.move(to: CGPoint(x: size.width * part / 3, y: 0))
+                      path.addLine(to: CGPoint(x: size.width * part / 3, y: size.height))
+                      path.move(to: CGPoint(x: 0, y: size.height * part / 3))
+                      path.addLine(to: CGPoint(x: size.width, y: size.height * part / 3))
+                  }
+                  lines.path = path.cgPath
+                  lines.frame = host.bounds
+              }
+
+              private func say(_ text: String, stay: Double = 2.5) {
+                  hint.text = text
+                  hint.alpha = 1
+                  hint.layer.removeAllAnimations()
+                  UIView.animate(withDuration: 0.4, delay: stay, options: [.beginFromCurrentState], animations: { self.hint.alpha = 0 }, completion: nil)
+              }
+
+              private func tap(_ strong: Bool = false) {
+                  UIImpactFeedbackGenerator(style: strong ? .medium : .light).impactOccurred()
+              }
+
+              /// Which controls show: everything while idle, almost nothing while a video records.
+              private func paint() {
+                  let idle = !recording
+                  let back = input?.device.position != .front
+                  closeButton.isHidden = !idle
+                  side.isHidden = !idle
+                  libraryButton.isHidden = !idle
+                  flipButton.isHidden = !idle
+                  lockMark.isHidden = idle || locked
+                  clock.isHidden = idle
+                  flashButton.isHidden = !back
+                  flashButton.setImage(symbol(flash ? "bolt.fill" : "bolt.slash.fill"), for: .normal)
+                  flashButton.tintColor = flash ? UIColor.systemYellow : UIColor.white
+                  gridButton.tintColor = grid ? UIColor.systemYellow : UIColor.white
+                  timerButton.tintColor = timer > 0 ? UIColor.systemYellow : UIColor.white
+                  timerButton.setImage(timer > 0 ? nil : symbol("timer"), for: .normal)
+                  timerButton.setTitle(timer > 0 ? "\(timer)s" : nil, for: .normal)
+                  timerButton.titleLabel?.font = UIFont.systemFont(ofSize: 15, weight: .bold)
+                  lines.isHidden = !grid
+                  zoomRow.isHidden = stops.count < 2
+                  shutter.place(recording: recording, locked: locked, animated: true)
+                  shutter.accessibilityLabel = recording ? "Stop recording" : "Take photo"
+              }
+
+              private func label(_ value: CGFloat) -> String {
+                  let rounded = (value * 10).rounded() / 10
+                  if rounded < 1 { return String(format: "%.1f", Double(rounded)).replacingOccurrences(of: "0.", with: ".") }
+                  if abs(rounded - rounded.rounded()) < 0.05 { return String(Int(rounded.rounded())) }
+                  return String(format: "%.1f", Double(rounded))
+              }
+
+              private func buildZoom() {
+                  for old in zoomRow.arrangedSubviews { zoomRow.removeArrangedSubview(old); old.removeFromSuperview() }
+                  for (index, _) in stops.enumerated() {
+                      let button = UIButton(type: .custom)
+                      button.tag = index
+                      button.titleLabel?.font = UIFont.systemFont(ofSize: 13, weight: .bold)
+                      button.layer.cornerRadius = 19
+                      button.translatesAutoresizingMaskIntoConstraints = false
+                      button.heightAnchor.constraint(equalToConstant: 38).isActive = true
+                      button.widthAnchor.constraint(greaterThanOrEqualToConstant: 38).isActive = true
+                      button.contentEdgeInsets = UIEdgeInsets(top: 0, left: 8, bottom: 0, right: 8)
+                      button.addTarget(self, action: #selector(pickZoom(_:)), for: .touchUpInside)
+                      zoomRow.addArrangedSubview(button)
+                  }
+                  paintZoom()
+              }
+
+              private func paintZoom() {
+                  var on = 0
+                  for (index, stop) in stops.enumerated() where shown + 0.001 >= stop { on = index }
+                  for case let button as UIButton in zoomRow.arrangedSubviews {
+                      let index = button.tag
+                      guard index < stops.count else { continue }
+                      let active = index == on
+                      button.setTitle(active ? label(shown) + "×" : label(stops[index]), for: .normal)
+                      button.setTitleColor(active ? UIColor.systemYellow : UIColor.white, for: .normal)
+                      button.backgroundColor = active ? UIColor(white: 0, alpha: 0.45) : UIColor.clear
+                  }
+              }
+
+              // MARK: the camera itself (always on `queue`)
+
+              private func lens(front: Bool) -> AVCaptureDevice? {
+                  if front { return AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front) }
+                  let kinds: [AVCaptureDevice.DeviceType] = [.builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera]
+                  return AVCaptureDevice.DiscoverySession(deviceTypes: kinds, mediaType: .video, position: .back).devices.first
+              }
+
+              private func configure() {
+                  session.beginConfiguration()
+                  if session.canSetSessionPreset(.hd1920x1080) { session.sessionPreset = .hd1920x1080 } else { session.sessionPreset = .high }
+                  attach(front: front)
+                  if session.canAddOutput(still) { session.addOutput(still) }
+                  if session.canAddOutput(movie) { session.addOutput(movie) }
+                  session.commitConfiguration()
+                  tune()
+                  session.startRunning()
+              }
+
+              /// Swaps the lens. Called inside a configuration.
+              private func attach(front: Bool) {
+                  if let old = input { session.removeInput(old) }
+                  input = nil
+                  guard let device = lens(front: front), let made = try? AVCaptureDeviceInput(device: device), session.canAddInput(made) else { return }
+                  session.addInput(made)
+                  input = made
+                  let steps = device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat(truncating: $0) }
+                  let wide = device.deviceType == .builtInTripleCamera || device.deviceType == .builtInDualWideCamera
+                  var list: [CGFloat] = [1, 2]
+                  var one: CGFloat = 1
+                  if front {
+                      list = [1]
+                  } else if wide {
+                      one = steps.first ?? 2
+                      list = [0.5, 1, 2]
+                      if steps.count > 1, steps[1] / one > 2.05 { list.append(steps[1] / one) }
+                  } else if let tele = steps.first, tele > 2.05 {
+                      list.append(tele)
+                  }
+                  // The picture opens at 1×, which on a phone with an ultra-wide lens is not the lens's widest view.
+                  let start = min(max(one, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
+                  if (try? device.lockForConfiguration()) != nil {
+                      device.videoZoomFactor = start
+                      if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
+                      if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
+                      device.unlockForConfiguration()
+                  }
+                  DispatchQueue.main.async {
+                      self.base = one
+                      self.stops = list
+                      self.shown = start / one
+                      self.buildZoom()
+                      self.paint()
+                  }
+              }
+
+              private func tune() {
+                  let mirrored = input?.device.position == .front
+                  let outputs: [AVCaptureOutput] = [still, movie]
+                  for output in outputs {
+                      guard let link = output.connection(with: .video) else { continue }
+                      if link.isVideoOrientationSupported { link.videoOrientation = .portrait }
+                      if link.isVideoMirroringSupported {
+                          link.automaticallyAdjustsVideoMirroring = false
+                          link.isVideoMirrored = mirrored
+                      }
+                  }
+                  if let link = movie.connection(with: .video) {
+                      if link.isVideoStabilizationSupported { link.preferredVideoStabilizationMode = .auto }
+                      if movie.availableVideoCodecTypes.contains(.h264) {
+                          let settings: [String: Any] = [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: bits]]
+                          movie.setOutputSettings(settings, for: link)
+                      }
+                  }
+                  movie.maxRecordedDuration = CMTime(seconds: maxSeconds, preferredTimescale: 600)
+              }
+
+              private func torch(_ on: Bool) {
+                  guard let device = input?.device, device.hasTorch, device.isTorchAvailable else { return }
+                  if (try? device.lockForConfiguration()) != nil {
+                      device.torchMode = on ? .on : .off
+                      device.unlockForConfiguration()
+                  }
+              }
+
+              private func zoom(to wanted: CGFloat, smooth: Bool) {
+                  guard let device = input?.device else { return }
+                  let low = device.minAvailableVideoZoomFactor
+                  let high = min(device.maxAvailableVideoZoomFactor, base * 10)
+                  let factor = min(max(wanted * base, low), high)
+                  if (try? device.lockForConfiguration()) != nil {
+                      if smooth {
+                          device.ramp(toVideoZoomFactor: factor, withRate: 5)
+                      } else {
+                          if device.isRampingVideoZoom { device.cancelVideoZoomRamp() }
+                          device.videoZoomFactor = factor
+                      }
+                      device.unlockForConfiguration()
+                  }
+                  shown = factor / base
+                  paintZoom()
+              }
+
+              // MARK: taps
+
+              @objc private func close() { finish(["files": [[String: Any]](), "closed": true]) }
+              @objc private func library() { finish(["files": [[String: Any]](), "library": true]) }
+
+              @objc private func toggleFlash() { flash = !flash; tap(); paint() }
+              @objc private func toggleGrid() { grid = !grid; tap(); paint() }
+              @objc private func nextTimer() {
+                  timer = timer == 0 ? 3 : (timer == 3 ? 10 : 0)
+                  stopCount()
+                  tap()
+                  paint()
+              }
+
+              @objc private func pickZoom(_ sender: UIButton) {
+                  guard sender.tag < stops.count else { return }
+                  tap()
+                  zoom(to: stops[sender.tag], smooth: true)
+              }
+
+              @objc private func turn() {
+                  guard !recording, !busy else { return }
+                  stopCount()
+                  tap()
+                  let next = input?.device.position != .front
+                  UIView.transition(with: host, duration: 0.35, options: [.transitionFlipFromLeft], animations: nil, completion: nil)
+                  queue.async {
+                      self.session.beginConfiguration()
+                      self.attach(front: next)
+                      self.session.commitConfiguration()
+                      self.tune()
+                  }
+              }
+
+              @objc private func pinch(_ gesture: UIPinchGestureRecognizer) {
+                  if gesture.state == .began { pinchFrom = shown }
+                  if gesture.state == .began || gesture.state == .changed { zoom(to: pinchFrom * gesture.scale, smooth: false) }
+              }
+
+              @objc private func focus(_ gesture: UITapGestureRecognizer) {
+                  guard let layer = preview, let device = input?.device else { return }
+                  let at = gesture.location(in: host)
+                  let point = layer.captureDevicePointConverted(fromLayerPoint: at)
+                  if (try? device.lockForConfiguration()) != nil {
+                      if device.isFocusPointOfInterestSupported, device.isFocusModeSupported(.continuousAutoFocus) {
+                          device.focusPointOfInterest = point
+                          device.focusMode = .continuousAutoFocus
+                      }
+                      if device.isExposurePointOfInterestSupported, device.isExposureModeSupported(.continuousAutoExposure) {
+                          device.exposurePointOfInterest = point
+                          device.exposureMode = .continuousAutoExposure
+                      }
+                      device.unlockForConfiguration()
+                  }
+                  square.center = at
+                  square.alpha = 1
+                  square.transform = CGAffineTransform(scaleX: 1.35, y: 1.35)
+                  UIView.animate(withDuration: 0.2, animations: { self.square.transform = CGAffineTransform.identity })
+                  UIView.animate(withDuration: 0.3, delay: 0.9, options: [], animations: { self.square.alpha = 0 }, completion: nil)
+              }
+
+              // MARK: the shutter
+
+              @objc private func pressed(_ gesture: UILongPressGestureRecognizer) {
+                  let at = gesture.location(in: view)
+                  switch gesture.state {
+                  case .began:
+                      if recording && locked { endsLock = true; return }
+                      endsLock = false
+                      if countdown != nil { stopCount(); endsLock = true; return }
+                      holdStart = at
+                      holdZoom = shown
+                      cancelling = false
+                      holdTimer?.invalidate()
+                      holdTimer = Timer.scheduledTimer(withTimeInterval: 0.28, repeats: false) { [weak self] _ in self?.record() }
+                  case .changed:
+                      guard recording, !locked, !endsLock else { return }
+                      let dx = at.x - holdStart.x
+                      let dy = at.y - holdStart.y
+                      if dx > 74 {
+                          locked = true
+                          cancelling = false
+                          tap(true)
+                          say("Recording hands-free · tap the square to stop", stay: 4)
+                          paint()
+                          return
+                      }
+                      let out = dx < -90
+                      if out != cancelling {
+                          cancelling = out
+                          if out { say("Let go to cancel", stay: 30) } else { say("Slide up to zoom · right to lock", stay: 2) }
+                      }
+                      if !out, dy < -8 { zoom(to: holdZoom * pow(2, (-dy - 8) / 110), smooth: false) }
+                  case .ended:
+                      holdTimer?.invalidate()
+                      holdTimer = nil
+                      if endsLock {
+                          endsLock = false
+                          if recording && locked { stopRecording(keep: true) }
+                          return
+                      }
+                      if recording {
+                          if !locked { stopRecording(keep: !cancelling) }
+                      } else {
+                          snap()
+                      }
+                  case .cancelled, .failed:
+                      holdTimer?.invalidate()
+                      holdTimer = nil
+                      endsLock = false
+                      if recording && !locked { stopRecording(keep: true) }
+                  default:
+                      break
+                  }
+              }
+
+              private func stopCount() {
+                  countdown?.invalidate()
+                  countdown = nil
+                  count.isHidden = true
+              }
+
+              private func snap() {
+                  guard !busy, !recording, input != nil else { return }
+                  if timer == 0 { shoot(); return }
+                  left = timer
+                  count.text = String(left)
+                  count.isHidden = false
+                  countdown = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                      guard let self = self else { return }
+                      self.left -= 1
+                      if self.left <= 0 { self.stopCount(); self.shoot() } else { self.count.text = String(self.left) }
+                  }
+              }
+
+              private func shoot() {
+                  guard !busy else { return }
+                  busy = true
+                  let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
+                  if still.supportedFlashModes.contains(.on), input?.device.hasFlash == true { settings.flashMode = flash ? .on : .off }
+                  tap(true)
+                  blink.alpha = 0.7
+                  UIView.animate(withDuration: 0.25, animations: { self.blink.alpha = 0 })
+                  queue.async { self.still.capturePhoto(with: settings, delegate: self) }
+              }
+
+              func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+                  var kept: URL?
+                  if error == nil, let data = photo.fileDataRepresentation() {
+                      let to = AppExtrasPlugin.folder().appendingPathComponent(UUID().uuidString + "-photo.jpg")
+                      if (try? data.write(to: to)) != nil { kept = to }
+                  }
+                  DispatchQueue.main.async {
+                      self.busy = false
+                      if let kept = kept {
+                          self.finish(["files": [AppExtrasPlugin.describe(kept)], "ms": 0])
+                      } else {
+                          self.say("That photo couldn't be taken. Try again.")
+                      }
+                  }
+              }
+
+              private func record() {
+                  holdTimer = nil
+                  guard !recording, !busy, input != nil else { return }
+                  let allowed = AVCaptureDevice.authorizationStatus(for: .audio)
+                  if allowed == .notDetermined {
+                      // Asked once, outside a recording: a question in the middle of a hold would break it.
+                      AVCaptureDevice.requestAccess(for: .audio) { _ in }
+                      endsLock = true
+                      say("Hold the circle again to record a video", stay: 4)
+                      return
+                  }
+                  recording = true
+                  locked = false
+                  dropped = false
+                  cancelling = false
+                  began = Date()
+                  tap(true)
+                  paint()
+                  clock.text = "0:00"
+                  shutter.run(seconds: maxSeconds)
+                  say("Slide up to zoom · right to lock", stay: 3)
+                  clockTimer?.invalidate()
+                  clockTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+                      guard let self = self, let began = self.began else { return }
+                      let seconds = Int(Date().timeIntervalSince(began))
+                      self.clock.text = String(format: "%d:%02d", seconds / 60, seconds % 60)
+                  }
+                  let to = AppExtrasPlugin.folder().appendingPathComponent(UUID().uuidString + "-video.mov")
+                  let withSound = allowed == .authorized
+                  let light = flash && input?.device.position != .front
+                  queue.async {
+                      // The microphone joins only now, so opening the camera never interrupts music.
+                      if withSound, self.sound == nil, let mic = AVCaptureDevice.default(for: .audio), let made = try? AVCaptureDeviceInput(device: mic) {
+                          self.session.beginConfiguration()
+                          if self.session.canAddInput(made) { self.session.addInput(made); self.sound = made }
+                          self.session.commitConfiguration()
+                          self.tune()
+                      }
+                      if light { self.torch(true) }
+                      self.movie.startRecording(to: to, recordingDelegate: self)
+                  }
+              }
+
+              private func stopRecording(keep: Bool) {
+                  guard recording else { return }
+                  dropped = !keep
+                  queue.async { self.movie.stopRecording() }
+              }
+
+              func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo outputFileURL: URL, from connections: [AVCaptureConnection], error: Error?) {
+                  var good = error == nil
+                  if let failure = error as NSError?, let ended = failure.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool { good = ended }
+                  queue.async {
+                      self.torch(false)
+                      if let mic = self.sound {
+                          self.session.beginConfiguration()
+                          self.session.removeInput(mic)
+                          self.session.commitConfiguration()
+                          self.sound = nil
+                      }
+                  }
+                  DispatchQueue.main.async {
+                      let seconds = Date().timeIntervalSince(self.began ?? Date())
+                      self.recording = false
+                      self.locked = false
+                      self.endsLock = false
+                      self.clockTimer?.invalidate()
+                      self.clockTimer = nil
+                      self.shutter.rest()
+                      self.paint()
+                      if self.dropped || !good || seconds < 0.7 {
+                          try? FileManager.default.removeItem(at: outputFileURL)
+                          self.say(self.dropped ? "Video discarded" : (good ? "Too short. Keep holding for a video." : "That video couldn't be recorded. Try again."))
+                          return
+                      }
+                      self.finish(["files": [AppExtrasPlugin.describe(outputFileURL)], "ms": Int(seconds * 1000)])
+                  }
+              }
+
+              private func finish(_ answer: [String: Any]) {
+                  guard !finished else { return }
+                  finished = true
+                  stopCount()
+                  holdTimer?.invalidate()
+                  clockTimer?.invalidate()
+                  queue.async { self.session.stopRunning() }
+                  let tell = done
+                  done = nil
+                  tell?(answer)
+                  dismiss(animated: true, completion: nil)
+              }
+          }
+
+          /// The larger iPhone abilities: the app's own live camera and uploads that carry on after the app is left.
+          @objc(AppMorePlugin)
+          public class AppMorePlugin: CAPPlugin, CAPBridgedPlugin {
+              public let identifier = "AppMorePlugin"
+              public let jsName = "AppMore"
+              public let pluginMethods: [CAPPluginMethod] = [
+                  CAPPluginMethod(name: "capabilities", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "liveCamera", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "uploadStart", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "uploadState", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "uploadCancel", returnType: CAPPluginReturnPromise)
+              ]
+
+              private var showing = false
+
+              @objc func capabilities(_ call: CAPPluginCall) {
+                  _ = AppUploads.shared
+                  call.resolve(["version": 1, "liveCamera": AVCaptureDevice.default(for: .video) != nil, "uploads": true])
+              }
+
+              @objc func liveCamera(_ call: CAPPluginCall) {
+                  let front = call.getBool("front") ?? false
+                  let seconds = Double(call.getInt("maxSeconds") ?? 180)
+                  let bits = call.getInt("bits") ?? 5_000_000
+                  let open: (Bool) -> Void = { allowed in
+                      DispatchQueue.main.async {
+                          guard allowed else { call.resolve(["denied": true]); return }
+                          guard !self.showing, let host = self.bridge?.viewController, AVCaptureDevice.default(for: .video) != nil else { call.reject("no camera"); return }
+                          let screen = LiveCamera()
+                          screen.front = front
+                          screen.maxSeconds = max(5, min(seconds, 600))
+                          screen.bits = max(1_000_000, min(bits, 20_000_000))
+                          screen.modalPresentationStyle = .fullScreen
+                          screen.modalTransitionStyle = .crossDissolve
+                          self.showing = true
+                          screen.done = { answer in
+                              self.showing = false
+                              call.resolve(answer)
+                          }
+                          AppExtrasPlugin.top(host).present(screen, animated: true, completion: nil)
+                      }
+                  }
+                  switch AVCaptureDevice.authorizationStatus(for: .video) {
+                  case .authorized: open(true)
+                  case .notDetermined: AVCaptureDevice.requestAccess(for: .video) { granted in open(granted) }
+                  default: open(false)
+                  }
+              }
+
+              /// Only a file in the app's own cache folder may be sent.
+              static func ours(_ url: URL) -> Bool {
+                  guard let root = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return false }
+                  let base = root.standardizedFileURL.resolvingSymlinksInPath().path
+                  let asked = url.standardizedFileURL.resolvingSymlinksInPath().path
+                  return asked.hasPrefix(base.hasSuffix("/") ? base : base + "/")
+              }
+
+              @objc func uploadStart(_ call: CAPPluginCall) {
+                  guard let id = call.getString("id"), let raw = call.getString("url"), let url = URL(string: raw), url.scheme == "https",
+                        let uri = call.getString("uri"), let given = call.getObject("headers") else { call.reject("bad request"); return }
+                  let file = uri.hasPrefix("file:") ? (URL(string: uri) ?? URL(fileURLWithPath: uri)) : URL(fileURLWithPath: uri)
+                  guard AppMorePlugin.ours(file) else { call.reject("not this app's file"); return }
+                  var headers: [String: String] = [:]
+                  for (name, value) in given {
+                      if let text = value as? String { headers[name] = text }
+                  }
+                  call.resolve(["started": AppUploads.shared.begin(id: id, url: url, headers: headers, file: file)])
+              }
+
+              @objc func uploadState(_ call: CAPPluginCall) {
+                  guard let id = call.getString("id") else { call.reject("bad request"); return }
+                  call.resolve(AppUploads.shared.state(id))
+              }
+
+              @objc func uploadCancel(_ call: CAPPluginCall) {
+                  guard let id = call.getString("id") else { call.reject("bad request"); return }
+                  AppUploads.shared.cancel(id)
+                  call.resolve()
+              }
+          }
+
+          /// Adds these abilities to what the page can ask for.
+          enum AppMore {
+              static func register(_ bridge: CAPBridgeProtocol?) {
+                  bridge?.registerPluginInstance(AppMorePlugin())
+                  _ = AppUploads.shared
+              }
+          }
+          SWIFT
           undo() {
             echo "::warning::Apple's tab bar could not be added ($1); building without it"
             cp /tmp/project.pbxproj.bak ios/App/App.xcodeproj/project.pbxproj
             cp /tmp/Main.storyboard.bak $APPDIR/Base.lproj/Main.storyboard
             cp /tmp/AppDelegate.swift.bak $APPDIR/AppDelegate.swift
-            rm -f $APPDIR/GlassTabs.swift $APPDIR/GlassPieces.swift $APPDIR/AppExtras.swift
+            rm -f $APPDIR/GlassTabs.swift $APPDIR/GlassPieces.swift $APPDIR/AppExtras.swift $APPDIR/AppMore.swift
           }
           ruby -e "require 'xcodeproj'" 2>/dev/null || gem install xcodeproj --user-install >/dev/null 2>&1 || sudo gem install xcodeproj >/dev/null 2>&1 || true
           cat > /tmp/addfile.rb <<'RUBY'
@@ -1153,7 +2126,7 @@ jobs:
           project = Xcodeproj::Project.open('ios/App/App.xcodeproj')
           target = project.targets.find { |t| t.name == 'App' } or abort('no App target')
           group = project.main_group.find_subpath('App', false) or abort('no App group')
-          target.add_file_references([group.new_reference('GlassTabs.swift'), group.new_reference('GlassPieces.swift'), group.new_reference('AppExtras.swift')])
+          target.add_file_references([group.new_reference('GlassTabs.swift'), group.new_reference('GlassPieces.swift'), group.new_reference('AppExtras.swift'), group.new_reference('AppMore.swift')])
           project.save
           RUBY
           if ! ruby /tmp/addfile.rb; then undo "project file"; exit 0; fi
@@ -1164,6 +2137,7 @@ jobs:
           sed -i '' 's/return ApplicationDelegateProxy.shared.application(application, continue: userActivity/if AppInbox.spotlight(userActivity) { return true }; return ApplicationDelegateProxy.shared.application(application, continue: userActivity/' $APPDIR/AppDelegate.swift
           grep -q 'AppInbox.spotlight' $APPDIR/AppDelegate.swift || echo "::warning::iPhone search results will open the app without going to their place"
           echo "APP_EXTRAS=1" >> "$GITHUB_ENV"
+          echo "APP_MORE=1" >> "$GITHUB_ENV"
 
       - name: Icon and launch screen
         working-directory: app
@@ -1256,6 +2230,14 @@ jobs:
           }
           xcodebuild -version
           BUILT=0; make && BUILT=1
+          MORE_STUB='import Capacitor\nenum AppMore { static func register(_ bridge: CAPBridgeProtocol?) {} }\n'
+          if [ "$BUILT" != "1" ] && [ "$APP_MORE" = "1" ]; then
+            # The newest abilities are left out first, on their own: everything older stays as it was
+            echo "::warning::The live camera and background sending did not build; this IPA is made without them. The lines below say why."
+            grep -n "error:" /tmp/build.log | head -n 40 || true
+            printf "$MORE_STUB" > App/AppMore.swift
+            make && BUILT=1
+          fi
           if [ "$BUILT" != "1" ] && [ "$APP_EXTRAS" = "1" ]; then
             # The smaller abilities are left out first, on their own: the glass and everything older stay as they were
             echo "::warning::The new iPhone abilities (Camera Roll, photo picker, camera, icon number, search) did not build; this IPA is made without them. The lines below say why."
@@ -1275,7 +2257,7 @@ jobs:
                 cp /tmp/project.pbxproj.bak App.xcodeproj/project.pbxproj
                 cp /tmp/Main.storyboard.bak App/Base.lproj/Main.storyboard
                 cp /tmp/AppDelegate.swift.bak App/AppDelegate.swift
-                rm -f App/GlassTabs.swift App/GlassPieces.swift App/AppExtras.swift
+                rm -f App/GlassTabs.swift App/GlassPieces.swift App/AppExtras.swift App/AppMore.swift
                 make || { tail -n 60 /tmp/build.log; exit 1; }
               fi
             else
