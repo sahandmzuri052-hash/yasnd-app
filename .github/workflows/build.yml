@@ -316,6 +316,7 @@ jobs:
                   CAPPluginMethod(name: "capabilities", returnType: CAPPluginReturnPromise),
                   CAPPluginMethod(name: "place", returnType: CAPPluginReturnPromise),
                   CAPPluginMethod(name: "moveComposer", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "ride", returnType: CAPPluginReturnPromise),
                   CAPPluginMethod(name: "clear", returnType: CAPPluginReturnPromise),
                   CAPPluginMethod(name: "focusComposer", returnType: CAPPluginReturnPromise),
                   CAPPluginMethod(name: "blurComposer", returnType: CAPPluginReturnPromise),
@@ -337,6 +338,78 @@ jobs:
               private var composerEpoch: Double = -1
               private var touchedAt: TimeInterval = 0
               private var darkGlass = true
+              /// The typing row's pieces sit in a box of their own. The box rides the keyboard inside the keyboard's own
+              /// animation (same moment, same time, same curve); the page only says where the row rests and how far it
+              /// wants it lifted. Nothing here runs until the page asks for it (`ride`), so an older page is untouched.
+              private var rideBox: UIView?
+              private var rideHeard = false
+              private var rideLift: CGFloat = 0
+              private var rideWanted: CGFloat = 0
+              private var rideRoom: CGFloat = 0
+              private var rideUntil: TimeInterval = 0
+
+              override public func load() {
+                  NotificationCenter.default.addObserver(self, selector: #selector(keyboardMoves(_:)), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+              }
+
+              private func rideHome(in layer: UIView) -> UIView {
+                  if let box = rideBox {
+                      if box.superview !== layer { layer.addSubview(box) }
+                      return box
+                  }
+                  let box = UIView(frame: layer.bounds)
+                  box.backgroundColor = .clear
+                  box.isOpaque = false
+                  box.transform = CGAffineTransform(translationX: 0, y: -rideLift)
+                  layer.addSubview(box)
+                  rideBox = box
+                  return box
+              }
+
+              private func ride(to lift: CGFloat, duration: Double, curve: UInt) {
+                  rideLift = lift
+                  guard let box = rideBox else { return }
+                  let move = { box.transform = CGAffineTransform(translationX: 0, y: -lift) }
+                  if duration <= 0.01 { UIView.performWithoutAnimation(move); return }
+                  UIView.animate(withDuration: duration, delay: 0, options: [UIView.AnimationOptions(rawValue: curve << 16), .beginFromCurrentState, .allowUserInteraction, .overrideInheritedDuration, .overrideInheritedCurve], animations: move, completion: nil)
+              }
+
+              @objc private func keyboardMoves(_ note: Notification) {
+                  guard rideHeard, let host = bridge?.viewController, let info = note.userInfo,
+                        let end = (info[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue else { return }
+                  let covered = max(0, host.view.bounds.height - host.view.convert(end, from: nil).minY)
+                  // Only its own field lifts the row; a keyboard that leaves always brings it back down.
+                  let typing = composer?.isFirstResponder == true
+                  let lift: CGFloat = covered > 0 ? (typing ? max(0, covered - rideRoom) : rideLift) : 0
+                  if abs(lift - rideLift) < 0.5 { return }
+                  let duration = (info[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
+                  let curve = (info[UIResponder.keyboardAnimationCurveUserInfoKey] as? NSNumber)?.uintValue ?? 7
+                  rideWanted = lift
+                  rideUntil = ProcessInfo.processInfo.systemUptime + max(duration, 0.25) + 0.3
+                  ride(to: lift, duration: duration, curve: curve)
+              }
+
+              /// The page's own word on how far the row is lifted. While the keyboard's ride is under way it waits;
+              /// afterwards the page's word wins, so the glass always ends where the page's buttons are.
+              private func settleRide() {
+                  let now = ProcessInfo.processInfo.systemUptime
+                  if now < rideUntil {
+                      DispatchQueue.main.asyncAfter(deadline: .now() + (rideUntil - now) + 0.02) { [weak self] in self?.settleRide() }
+                      return
+                  }
+                  if abs(rideWanted - rideLift) > 0.5 { ride(to: rideWanted, duration: 0.25, curve: 7) }
+              }
+
+              @objc func ride(_ call: CAPPluginCall) {
+                  let lift = CGFloat(call.getDouble("lift") ?? 0), room = CGFloat(call.getDouble("room") ?? 0)
+                  DispatchQueue.main.async {
+                      self.rideHeard = true
+                      self.rideRoom = max(0, room)
+                      self.rideWanted = max(0, lift)
+                      self.settleRide()
+                      call.resolve(["lift": self.rideLift])
+                  }
+              }
 
               private func glassAvailable() -> Bool {
                   #if compiler(>=6.2)
@@ -535,9 +608,11 @@ jobs:
                       hint.text = (input["placeholder"] as? String) ?? "Message"
                       hint.font = font
                       hint.textColor = GlassPiecesPlugin.color(input["placeholderColor"])
-                      if glass.superview !== layer { layer.addSubview(glass) }
-                      if hint.superview !== layer { layer.addSubview(hint) }
-                      if field.superview !== layer { layer.addSubview(field) }
+                      // A row that rides keeps its pill in the riding box, in the place it rests with the keyboard down.
+                      let home: UIView = (piece["ride"] as? Bool == true) ? rideHome(in: layer) : layer
+                      if glass.superview !== home { home.addSubview(glass) }
+                      if hint.superview !== home { home.addSubview(hint) }
+                      if field.superview !== home { home.addSubview(field) }
                       setComposerHidden(false)
                       return true
                   }
@@ -547,7 +622,7 @@ jobs:
 
               @objc func capabilities(_ call: CAPPluginCall) {
                   // "field" names this text field's version: the page hands its typing pill only to one it knows.
-                  call.resolve(["composer": glassAvailable(), "composerRow": glassAvailable(), "field": glassAvailable() ? 2 : 0])
+                  call.resolve(["composer": glassAvailable(), "composerRow": glassAvailable(), "field": glassAvailable() ? 2 : 0, "ride": glassAvailable()])
               }
 
               @objc func place(_ call: CAPPluginCall) {
@@ -602,8 +677,9 @@ jobs:
                                   glass = UIVisualEffectView(effect: motion ? nil : effect)
                                   if motion { entering = effect }
                                   self.piecesByID[id] = glass
-                                  layer.addSubview(glass)
                               }
+                              let home: UIView = (piece["ride"] as? Bool == true) ? self.rideHome(in: layer) : layer
+                              if glass.superview !== home { home.addSubview(glass) }
                               UIView.performWithoutAnimation { glass.frame = frame }
                               glass.isUserInteractionEnabled = false
                               glass.layer.cornerRadius = min(GlassPiecesPlugin.num(piece["radius"]), frame.height / 2)
@@ -645,8 +721,9 @@ jobs:
                       let typing = self.composer?.isFirstResponder == true
                       if !hasComposer && !typing { self.setComposerHidden(true) }
                       if let field = self.composer, !field.isHidden {
-                          if let hint = self.placeholder { layer.bringSubviewToFront(hint) }
-                          layer.bringSubviewToFront(field)
+                          if let hint = self.placeholder { hint.superview?.bringSubviewToFront(hint) }
+                          field.superview?.bringSubviewToFront(field)
+                          if let box = self.rideBox, box.superview === layer { layer.bringSubviewToFront(box) }
                       }
                       layer.isHidden = drawn == 0 && !typing
                       call.resolve(["shown": drawn > 0, "composer": hasComposer, "grow": true])
@@ -673,8 +750,10 @@ jobs:
                       self.animatedIDs.removeAll()
                       self.decorationByID.removeAll()
                       let keep = self.composer != nil && (keepComposer || self.composer?.isFirstResponder == true)
+                      let stays: (UIView) -> Bool = { view in view === self.composerGlass || view === self.composer || view === self.placeholder }
                       self.layer?.subviews.forEach { view in
-                          if view === self.composerGlass || view === self.composer || view === self.placeholder { return }
+                          if stays(view) { return }
+                          if view === self.rideBox { view.subviews.forEach { inner in if !stays(inner) { inner.removeFromSuperview() } }; return }
                           view.removeFromSuperview()
                       }
                       self.setComposerHidden(!keep)
@@ -733,6 +812,10 @@ jobs:
                       self.composer = nil
                       self.composerEpoch = -1
                       self.placeholder = nil
+                      self.rideBox = nil
+                      self.rideLift = 0
+                      self.rideWanted = 0
+                      self.rideUntil = 0
                       call.resolve()
                   }
               }
