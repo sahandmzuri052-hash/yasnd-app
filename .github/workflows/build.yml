@@ -108,6 +108,7 @@ jobs:
           APPDIR=ios/App/App
           cp ios/App/App.xcodeproj/project.pbxproj /tmp/project.pbxproj.bak
           cp $APPDIR/Base.lproj/Main.storyboard /tmp/Main.storyboard.bak
+          cp $APPDIR/AppDelegate.swift /tmp/AppDelegate.swift.bak
           cat > $APPDIR/GlassTabs.swift <<'SWIFT'
           import UIKit
           import Capacitor
@@ -282,6 +283,7 @@ jobs:
               override func capacitorDidLoad() {
                   bridge?.registerPluginInstance(GlassTabsPlugin())
                   GlassExtras.register(bridge)
+                  AppExtras.register(bridge)
               }
           }
           SWIFT
@@ -756,11 +758,394 @@ jobs:
               }
           }
           SWIFT
+          # The smaller iPhone abilities: Camera Roll, Apple's photo picker and camera, the unread number on the icon,
+          # a screenshot notice, Apple's confirmation sheet, iPhone search, icon shortcuts and files shared into the app.
+          # It is a file of its own so that, should it not build, it alone is left out and the glass stays.
+          cat > $APPDIR/AppExtras.swift <<'SWIFT'
+          import UIKit
+          import Capacitor
+          import Photos
+          import PhotosUI
+          import CoreSpotlight
+          import UserNotifications
+          import UniformTypeIdentifiers
+
+          /// What iPhone hands the app before the page is listening: a Home Screen shortcut, a search result, files from another app.
+          enum AppInbox {
+              static var target: String?
+              static var files: [URL] = []
+              static var seen: URL?
+              static weak var plugin: AppExtrasPlugin?
+
+              static func open(_ target: String) {
+                  AppInbox.target = target
+                  plugin?.announce()
+              }
+
+              /// A result tapped in iPhone's own search names one of the app's places.
+              static func spotlight(_ activity: NSUserActivity) -> Bool {
+                  guard activity.activityType == CSSearchableItemActionType,
+                        let id = activity.userInfo?[CSSearchableItemActivityIdentifier] as? String else { return false }
+                  open(id)
+                  return true
+              }
+
+              /// A photo or video another app handed over is copied into the app's own temporary folder at once.
+              static func take(_ url: URL) {
+                  guard url.isFileURL, seen != url else { return }
+                  seen = url
+                  let scoped = url.startAccessingSecurityScopedResource()
+                  defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                  guard let copy = AppExtrasPlugin.keep(url) else { return }
+                  files.append(copy)
+                  open("files")
+              }
+          }
+
+          extension AppDelegate {
+              /// A shortcut picked by holding the app's icon.
+              @objc(application:performActionForShortcutItem:completionHandler:)
+              func application(_ application: UIApplication, performActionFor shortcutItem: UIApplicationShortcutItem, completionHandler: @escaping (Bool) -> Void) {
+                  AppInbox.open(shortcutItem.type)
+                  completionHandler(true)
+              }
+          }
+
+          /// Files picked or filmed, gathered from several answers that arrive on different threads.
+          final class AppExtrasFound {
+              private let lock = NSLock()
+              private var urls: [Int: URL] = [:]
+              func put(_ index: Int, _ url: URL) { lock.lock(); urls[index] = url; lock.unlock() }
+              func inOrder() -> [URL] {
+                  lock.lock(); defer { lock.unlock() }
+                  return urls.keys.sorted().compactMap { urls[$0] }
+              }
+          }
+
+          /// The smaller iPhone abilities the page can ask for: Camera Roll, Apple's photo picker and camera, the icon's unread
+          /// number, a screenshot notice, Apple's own confirmation sheet, iPhone search and files shared into the app.
+          @objc(AppExtrasPlugin)
+          public class AppExtrasPlugin: CAPPlugin, CAPBridgedPlugin, PHPickerViewControllerDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+              public let identifier = "AppExtrasPlugin"
+              public let jsName = "AppExtras"
+              public let pluginMethods: [CAPPluginMethod] = [
+                  CAPPluginMethod(name: "capabilities", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "takeLaunch", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "read", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "drop", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "saveToPhotos", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "pick", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "camera", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "badge", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "confirm", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "spotlight", returnType: CAPPluginReturnPromise)
+              ]
+
+              private var started = false
+              private var pickCall: CAPPluginCall?
+              private var shotCall: CAPPluginCall?
+
+              func start() {
+                  if started { return }
+                  started = true
+                  AppInbox.plugin = self
+                  NotificationCenter.default.addObserver(self, selector: #selector(screenshot), name: UIApplication.userDidTakeScreenshotNotification, object: nil)
+                  NotificationCenter.default.addObserver(self, selector: #selector(opened(_:)), name: Notification.Name("CapacitorOpenURLNotification"), object: nil)
+                  AppExtrasPlugin.sweep()
+              }
+
+              override public func load() { start() }
+
+              // MARK: files the page reads back
+
+              static func folder() -> URL {
+                  let dir = FileManager.default.temporaryDirectory.appendingPathComponent("yasnd-in", isDirectory: true)
+                  try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                  return dir
+              }
+
+              static func keep(_ url: URL) -> URL? {
+                  let to = folder().appendingPathComponent(UUID().uuidString + "-" + url.lastPathComponent)
+                  do { try FileManager.default.copyItem(at: url, to: to); return to } catch { return nil }
+              }
+
+              static func describe(_ url: URL) -> [String: Any] {
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+                  let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+                  let type = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+                  let whole = url.lastPathComponent
+                  let name = whole.count > 37 ? String(whole.dropFirst(37)) : whole
+                  return ["path": url.path, "name": name, "type": type, "size": size]
+              }
+
+              /// Only files this ability put in its own folder may be read back or removed by the page.
+              static func ours(_ path: String) -> Bool {
+                  let root = folder().standardizedFileURL.path
+                  let asked = URL(fileURLWithPath: path).standardizedFileURL.path
+                  return asked.hasPrefix(root.hasSuffix("/") ? root : root + "/")
+              }
+
+              /// Anything left behind by an earlier launch is cleared once it is an hour old.
+              static func sweep() {
+                  let dir = folder()
+                  guard let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
+                  for item in items {
+                      let made = (try? item.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? Date()
+                      if Date().timeIntervalSince(made) > 3600 { try? FileManager.default.removeItem(at: item) }
+                  }
+              }
+
+              func announce() {
+                  bridge?.triggerJSEvent(eventName: "appOpen", target: "window", data: "{}")
+              }
+
+              @objc private func screenshot() {
+                  bridge?.triggerJSEvent(eventName: "appScreenshot", target: "window", data: "{}")
+              }
+
+              @objc private func opened(_ note: Notification) {
+                  guard let info = note.object as? [String: Any], let url = info["url"] as? URL else { return }
+                  DispatchQueue.main.async { AppInbox.take(url) }
+              }
+
+              @objc func capabilities(_ call: CAPPluginCall) {
+                  start()
+                  call.resolve([
+                      "version": 1, "photos": true, "picker": true,
+                      "camera": UIImagePickerController.isSourceTypeAvailable(.camera),
+                      "badge": true, "screenshot": true, "confirm": true,
+                      "spotlight": CSSearchableIndex.isIndexingAvailable(), "inbox": true
+                  ])
+              }
+
+              @objc func takeLaunch(_ call: CAPPluginCall) {
+                  start()
+                  DispatchQueue.main.async {
+                      // A file that opened the app before this ability was listening is still remembered by the app itself.
+                      if let first = ApplicationDelegateProxy.shared.lastURL { AppInbox.take(first) }
+                      let files = AppInbox.files.map { AppExtrasPlugin.describe($0) }
+                      let target = AppInbox.target ?? ""
+                      AppInbox.files = []
+                      AppInbox.target = nil
+                      call.resolve(["target": target, "files": files])
+                  }
+              }
+
+              @objc func read(_ call: CAPPluginCall) {
+                  guard let path = call.getString("path"), AppExtrasPlugin.ours(path) else { call.reject("no file"); return }
+                  let offset = UInt64(max(0, call.getInt("offset") ?? 0))
+                  let length = min(max(1, call.getInt("length") ?? 1_048_576), 4_194_304)
+                  DispatchQueue.global(qos: .userInitiated).async {
+                      guard let handle = FileHandle(forReadingAtPath: path) else { call.reject("no file"); return }
+                      defer { try? handle.close() }
+                      do {
+                          try handle.seek(toOffset: offset)
+                          let data = try handle.read(upToCount: length) ?? Data()
+                          call.resolve(["data": data.base64EncodedString(), "bytes": data.count])
+                      } catch { call.reject("read failed") }
+                  }
+              }
+
+              @objc func drop(_ call: CAPPluginCall) {
+                  let paths = (call.getArray("paths") ?? []).compactMap { $0 as? String }
+                  for path in paths where AppExtrasPlugin.ours(path) { try? FileManager.default.removeItem(atPath: path) }
+                  call.resolve()
+              }
+
+              // MARK: Camera Roll
+
+              @objc func saveToPhotos(_ call: CAPPluginCall) {
+                  guard let raw = call.getString("uri") else { call.reject("no file"); return }
+                  let url = raw.hasPrefix("file:") ? (URL(string: raw) ?? URL(fileURLWithPath: raw)) : URL(fileURLWithPath: raw)
+                  let video = call.getBool("video") ?? false
+                  PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                      guard status == .authorized || status == .limited else { call.resolve(["saved": false, "denied": true]); return }
+                      PHPhotoLibrary.shared().performChanges({
+                          let request = PHAssetCreationRequest.forAsset()
+                          request.addResource(with: video ? .video : .photo, fileURL: url, options: nil)
+                      }, completionHandler: { done, _ in
+                          call.resolve(["saved": done, "denied": false])
+                      })
+                  }
+              }
+
+              // MARK: Apple's photo picker
+
+              @objc func pick(_ call: CAPPluginCall) {
+                  let limit = call.getInt("limit") ?? 1
+                  let videos = call.getBool("videos") ?? true
+                  DispatchQueue.main.async {
+                      guard self.pickCall == nil, self.shotCall == nil, let host = self.bridge?.viewController else { call.reject("busy"); return }
+                      var config = PHPickerConfiguration()
+                      config.selectionLimit = max(0, limit)
+                      config.filter = videos ? PHPickerFilter.any(of: [PHPickerFilter.images, PHPickerFilter.videos]) : PHPickerFilter.images
+                      config.preferredAssetRepresentationMode = .compatible
+                      let picker = PHPickerViewController(configuration: config)
+                      picker.delegate = self
+                      self.pickCall = call
+                      AppExtrasPlugin.top(host).present(picker, animated: true)
+                  }
+              }
+
+              public func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+                  picker.dismiss(animated: true)
+                  guard let call = pickCall else { return }
+                  pickCall = nil
+                  if results.isEmpty { call.resolve(["files": [[String: Any]]()]); return }
+                  let group = DispatchGroup()
+                  let found = AppExtrasFound()
+                  let asked = results.count
+                  for (index, result) in results.enumerated() {
+                      let provider = result.itemProvider
+                      let type = provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier) ? UTType.movie.identifier : UTType.image.identifier
+                      group.enter()
+                      provider.loadFileRepresentation(forTypeIdentifier: type) { url, _ in
+                          // The file is only there until this returns, so it is copied here.
+                          if let url = url, let copy = AppExtrasPlugin.keep(url) { found.put(index, copy) }
+                          group.leave()
+                      }
+                  }
+                  group.notify(queue: .main) {
+                      let files = found.inOrder().map { AppExtrasPlugin.describe($0) }
+                      call.resolve(["files": files, "missed": asked - files.count])
+                  }
+              }
+
+              // MARK: Apple's camera
+
+              @objc func camera(_ call: CAPPluginCall) {
+                  let video = call.getBool("video") ?? true
+                  let front = call.getBool("front") ?? false
+                  DispatchQueue.main.async {
+                      guard self.shotCall == nil, self.pickCall == nil, UIImagePickerController.isSourceTypeAvailable(.camera), let host = self.bridge?.viewController else { call.reject("no camera"); return }
+                      let picker = UIImagePickerController()
+                      picker.sourceType = .camera
+                      picker.mediaTypes = video ? [UTType.image.identifier, UTType.movie.identifier] : [UTType.image.identifier]
+                      picker.videoQuality = .typeHigh
+                      picker.videoMaximumDuration = 180
+                      if front, UIImagePickerController.isCameraDeviceAvailable(.front) { picker.cameraDevice = .front }
+                      picker.delegate = self
+                      picker.modalPresentationStyle = .fullScreen
+                      self.shotCall = call
+                      AppExtrasPlugin.top(host).present(picker, animated: true)
+                  }
+              }
+
+              public func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+                  picker.dismiss(animated: true)
+                  shotCall?.resolve(["files": [[String: Any]]()])
+                  shotCall = nil
+              }
+
+              public func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+                  picker.dismiss(animated: true)
+                  guard let call = shotCall else { return }
+                  shotCall = nil
+                  let movie = info[.mediaURL] as? URL
+                  let image = info[.originalImage] as? UIImage
+                  DispatchQueue.global(qos: .userInitiated).async {
+                      var kept: URL?
+                      if let movie = movie {
+                          kept = AppExtrasPlugin.keep(movie)
+                      } else if let image = image, let data = image.jpegData(compressionQuality: 0.92) {
+                          let to = AppExtrasPlugin.folder().appendingPathComponent(UUID().uuidString + "-photo.jpg")
+                          if (try? data.write(to: to)) != nil { kept = to }
+                      }
+                      var files: [[String: Any]] = []
+                      if let kept = kept { files.append(AppExtrasPlugin.describe(kept)) }
+                      call.resolve(["files": files])
+                  }
+              }
+
+              // MARK: the number on the app's icon
+
+              @objc func badge(_ call: CAPPluginCall) {
+                  let count = max(0, call.getInt("count") ?? 0)
+                  let ask = call.getBool("ask") ?? false
+                  let center = UNUserNotificationCenter.current()
+                  let apply: () -> Void = {
+                      DispatchQueue.main.async {
+                          if #available(iOS 16.0, *) { center.setBadgeCount(count, withCompletionHandler: nil) }
+                          else { UIApplication.shared.applicationIconBadgeNumber = count }
+                          call.resolve(["shown": true])
+                      }
+                  }
+                  center.getNotificationSettings { settings in
+                      let status = settings.authorizationStatus
+                      if status == .authorized || status == .provisional { apply(); return }
+                      if status == .notDetermined && ask {
+                          center.requestAuthorization(options: [.badge]) { granted, _ in
+                              if granted { apply() } else { call.resolve(["shown": false]) }
+                          }
+                          return
+                      }
+                      call.resolve(["shown": false])
+                  }
+              }
+
+              // MARK: Apple's own confirmation sheet
+
+              @objc func confirm(_ call: CAPPluginCall) {
+                  let title = call.getString("title")
+                  let message = call.getString("message")
+                  let ok = call.getString("confirm") ?? "OK"
+                  let cancel = call.getString("cancel") ?? "Cancel"
+                  let destructive = call.getBool("destructive") ?? false
+                  DispatchQueue.main.async {
+                      guard let host = self.bridge?.viewController else { call.reject("no screen"); return }
+                      let sheet = UIAlertController(title: title, message: message, preferredStyle: .actionSheet)
+                      sheet.addAction(UIAlertAction(title: ok, style: destructive ? .destructive : .default) { _ in call.resolve(["ok": true]) })
+                      sheet.addAction(UIAlertAction(title: cancel, style: .cancel) { _ in call.resolve(["ok": false]) })
+                      if let pop = sheet.popoverPresentationController, let view = host.view {
+                          pop.sourceView = view
+                          pop.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.maxY - 40, width: 1, height: 1)
+                      }
+                      AppExtrasPlugin.top(host).present(sheet, animated: true)
+                  }
+              }
+
+              static func top(_ host: UIViewController) -> UIViewController {
+                  var top = host
+                  while let next = top.presentedViewController { top = next }
+                  return top
+              }
+
+              // MARK: iPhone search
+
+              @objc func spotlight(_ call: CAPPluginCall) {
+                  let items = (call.getArray("items") ?? []).compactMap { $0 as? [String: Any] }
+                  let entries: [CSSearchableItem] = items.compactMap { item in
+                      guard let id = item["id"] as? String, let title = item["title"] as? String else { return nil }
+                      let set = CSSearchableItemAttributeSet(contentType: UTType.item)
+                      set.title = title
+                      set.contentDescription = item["text"] as? String
+                      set.keywords = item["words"] as? [String]
+                      return CSSearchableItem(uniqueIdentifier: id, domainIdentifier: "yasnd", attributeSet: set)
+                  }
+                  let index = CSSearchableIndex.default()
+                  index.deleteSearchableItems(withDomainIdentifiers: ["yasnd"]) { _ in
+                      index.indexSearchableItems(entries) { error in
+                          call.resolve(["count": error == nil ? entries.count : 0])
+                      }
+                  }
+              }
+          }
+
+          /// Adds these abilities to what the page can ask for.
+          enum AppExtras {
+              static func register(_ bridge: CAPBridgeProtocol?) {
+                  let plugin = AppExtrasPlugin()
+                  bridge?.registerPluginInstance(plugin)
+                  plugin.start()
+              }
+          }
+          SWIFT
           undo() {
             echo "::warning::Apple's tab bar could not be added ($1); building without it"
             cp /tmp/project.pbxproj.bak ios/App/App.xcodeproj/project.pbxproj
             cp /tmp/Main.storyboard.bak $APPDIR/Base.lproj/Main.storyboard
-            rm -f $APPDIR/GlassTabs.swift $APPDIR/GlassPieces.swift
+            cp /tmp/AppDelegate.swift.bak $APPDIR/AppDelegate.swift
+            rm -f $APPDIR/GlassTabs.swift $APPDIR/GlassPieces.swift $APPDIR/AppExtras.swift
           }
           ruby -e "require 'xcodeproj'" 2>/dev/null || gem install xcodeproj --user-install >/dev/null 2>&1 || sudo gem install xcodeproj >/dev/null 2>&1 || true
           cat > /tmp/addfile.rb <<'RUBY'
@@ -768,13 +1153,17 @@ jobs:
           project = Xcodeproj::Project.open('ios/App/App.xcodeproj')
           target = project.targets.find { |t| t.name == 'App' } or abort('no App target')
           group = project.main_group.find_subpath('App', false) or abort('no App group')
-          target.add_file_references([group.new_reference('GlassTabs.swift'), group.new_reference('GlassPieces.swift')])
+          target.add_file_references([group.new_reference('GlassTabs.swift'), group.new_reference('GlassPieces.swift'), group.new_reference('AppExtras.swift')])
           project.save
           RUBY
           if ! ruby /tmp/addfile.rb; then undo "project file"; exit 0; fi
           sed -i '' 's/customClass="CAPBridgeViewController" customModule="Capacitor"/customClass="AppViewController" customModule="App" customModuleProvider="target"/' $APPDIR/Base.lproj/Main.storyboard
           if ! grep -q 'customClass="AppViewController"' $APPDIR/Base.lproj/Main.storyboard; then undo "storyboard"; exit 0; fi
           echo "GLASS_TABS=1" >> "$GITHUB_ENV"
+          # A result tapped in iPhone's own search reaches the app through its delegate; without this line it only opens the app
+          sed -i '' 's/return ApplicationDelegateProxy.shared.application(application, continue: userActivity/if AppInbox.spotlight(userActivity) { return true }; return ApplicationDelegateProxy.shared.application(application, continue: userActivity/' $APPDIR/AppDelegate.swift
+          grep -q 'AppInbox.spotlight' $APPDIR/AppDelegate.swift || echo "::warning::iPhone search results will open the app without going to their place"
+          echo "APP_EXTRAS=1" >> "$GITHUB_ENV"
 
       - name: Icon and launch screen
         working-directory: app
@@ -819,6 +1208,29 @@ jobs:
           add NSFaceIDUsageDescription string "Used to open your private pictures and safe."
           add ITSAppUsesNonExemptEncryption bool false
           add UIRequiresFullScreen bool true
+          # Hold the app's icon: straight to the chat, the camera, films or the safe
+          /usr/libexec/PlistBuddy -c "Delete :UIApplicationShortcutItems" "$P" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :UIApplicationShortcutItems array" "$P"
+          i=0; for item in "chat|Chat|bubble.left.and.bubble.right.fill" "camera|Camera|camera.fill" "movies|Movies|film.fill" "safe|My safe|lock.fill"; do
+            IFS='|' read -r kind title symbol <<< "$item"
+            /usr/libexec/PlistBuddy -c "Add :UIApplicationShortcutItems:$i dict" "$P"
+            /usr/libexec/PlistBuddy -c "Add :UIApplicationShortcutItems:$i:UIApplicationShortcutItemType string $kind" "$P"
+            /usr/libexec/PlistBuddy -c "Add :UIApplicationShortcutItems:$i:UIApplicationShortcutItemTitle string $title" "$P"
+            /usr/libexec/PlistBuddy -c "Add :UIApplicationShortcutItems:$i:UIApplicationShortcutItemIconSymbolName string $symbol" "$P"
+            i=$((i+1))
+          done
+          if [ "$APP_EXTRAS" = "1" ]; then
+            # Photos and videos another app hands over ("Open in", "Copy to"); the app keeps its own copy of each
+            /usr/libexec/PlistBuddy -c "Delete :CFBundleDocumentTypes" "$P" 2>/dev/null || true
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes array" "$P"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0 dict" "$P"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:CFBundleTypeName string Photos and videos" "$P"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSHandlerRank string Alternate" "$P"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes array" "$P"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:0 string public.image" "$P"
+            /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes:0:LSItemContentTypes:1 string public.movie" "$P"
+            add LSSupportsOpeningDocumentsInPlace bool false
+          fi
           /usr/libexec/PlistBuddy -c "Delete :UIBackgroundModes" "$P" 2>/dev/null || true
           /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$P"
           /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$P"
@@ -843,7 +1255,15 @@ jobs:
               build > /tmp/build.log 2>&1
           }
           xcodebuild -version
-          if ! make; then
+          BUILT=0; make && BUILT=1
+          if [ "$BUILT" != "1" ] && [ "$APP_EXTRAS" = "1" ]; then
+            # The smaller abilities are left out first, on their own: the glass and everything older stay as they were
+            echo "::warning::The new iPhone abilities (Camera Roll, photo picker, camera, icon number, search) did not build; this IPA is made without them. The lines below say why."
+            grep -n "error:" /tmp/build.log | head -n 30 || true
+            printf 'import UIKit\nimport Capacitor\nenum AppInbox { static func spotlight(_ activity: NSUserActivity) -> Bool { return false } }\nenum AppExtras { static func register(_ bridge: CAPBridgeProtocol?) {} }\n' > App/AppExtras.swift
+            make && BUILT=1
+          fi
+          if [ "$BUILT" != "1" ]; then
             if [ "$GLASS_TABS" = "1" ]; then
               # First leave out only the chat's glass pieces, keeping the tab bar; if that still fails, leave out both
               echo "::warning::The chat's Apple glass did not build; trying with the tab bar only. The lines below say why."
@@ -854,7 +1274,8 @@ jobs:
                 grep -n "error:" /tmp/build.log | head -n 30 || true
                 cp /tmp/project.pbxproj.bak App.xcodeproj/project.pbxproj
                 cp /tmp/Main.storyboard.bak App/Base.lproj/Main.storyboard
-                rm -f App/GlassTabs.swift App/GlassPieces.swift
+                cp /tmp/AppDelegate.swift.bak App/AppDelegate.swift
+                rm -f App/GlassTabs.swift App/GlassPieces.swift App/AppExtras.swift
                 make || { tail -n 60 /tmp/build.log; exit 1; }
               fi
             else
