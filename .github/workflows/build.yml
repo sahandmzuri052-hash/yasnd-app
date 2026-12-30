@@ -1435,6 +1435,10 @@ jobs:
               private(set) var originalBrightness: Double?
               var active: Bool { originalBrightness != nil }
 
+              static func showsSurround(front: Bool, enabled: Bool, foreground: Bool) -> Bool {
+                  return front && enabled && foreground
+              }
+
               mutating func begin(front: Bool, enabled: Bool, brightness: Double) -> Bool {
                   guard front && enabled else { return false }
                   if originalBrightness == nil { originalBrightness = brightness }
@@ -1472,6 +1476,8 @@ jobs:
               private var flash = false
               private var selfieLight = SelfieLightState()
               private var photoStart: DispatchWorkItem?
+              private var cameraForeground = true
+              private let selfieShade = CAShapeLayer()
               private var grid = false
               private var timer = 0
               private var countdown: Timer?
@@ -1564,6 +1570,17 @@ jobs:
                   blink.alpha = 0
                   blink.isUserInteractionEnabled = false
                   view.addSubview(blink)
+
+                  // The preview never changes size. A rounded, softly shaded white ring sits above it,
+                  // below every control, and is already visible before the shutter is tapped.
+                  selfieShade.fillColor = UIColor.white.cgColor
+                  selfieShade.fillRule = .evenOdd
+                  selfieShade.shadowColor = UIColor.white.cgColor
+                  selfieShade.shadowOpacity = 1
+                  selfieShade.shadowRadius = 16
+                  selfieShade.shadowOffset = .zero
+                  selfieShade.isHidden = true
+                  view.layer.addSublayer(selfieShade)
 
                   let twice = UITapGestureRecognizer(target: self, action: #selector(turn))
                   twice.numberOfTapsRequired = 2
@@ -1682,6 +1699,7 @@ jobs:
 
                   say("Tap for a photo · hold for a video", stay: 3.5)
                   NotificationCenter.default.addObserver(self, selector: #selector(cameraInactive), name: UIApplication.willResignActiveNotification, object: nil)
+                  NotificationCenter.default.addObserver(self, selector: #selector(cameraActive), name: UIApplication.didBecomeActiveNotification, object: nil)
                   queue.async { self.configure() }
               }
 
@@ -1694,10 +1712,25 @@ jobs:
               }
 
               @objc private func cameraInactive() {
+                  cameraForeground = false
+                  refreshSelfieShade()
                   stopCount()
                   cancelPhotoStart()
                   stopSelfieLight()
                   if recording { stopRecording(keep: true) }
+              }
+
+              @objc private func cameraActive() {
+                  guard !finished else { return }
+                  cameraForeground = true
+                  refreshSelfieShade()
+              }
+
+              private func refreshSelfieShade() {
+                  CATransaction.begin()
+                  CATransaction.setDisableActions(true)
+                  selfieShade.isHidden = !SelfieLightState.showsSurround(front: input?.device.position == .front, enabled: flash, foreground: cameraForeground)
+                  CATransaction.commit()
               }
 
               private func cancelPhotoStart() {
@@ -1712,9 +1745,6 @@ jobs:
                   let screen = view.window?.windowScene?.screen ?? UIScreen.main
                   guard selfieLight.begin(front: input?.device.position == .front, enabled: flash, brightness: Double(screen.brightness)) else { return false }
                   screen.brightness = 1
-                  view.backgroundColor = UIColor.white
-                  view.setNeedsLayout()
-                  view.layoutIfNeeded()
                   return true
               }
 
@@ -1722,14 +1752,21 @@ jobs:
                   guard let saved = selfieLight.stop() else { return }
                   let screen = view.window?.windowScene?.screen ?? UIScreen.main
                   screen.brightness = CGFloat(saved)
-                  view.backgroundColor = UIColor.black
-                  view.setNeedsLayout()
               }
 
               override func viewDidLayoutSubviews() {
                   super.viewDidLayoutSubviews()
-                  // A bright perimeter lights the face without hiding the live preview or covering controls.
-                  host.frame = selfieLight.active ? view.bounds.insetBy(dx: 32, dy: 64) : view.bounds
+                  // Keep framing identical with light off, on, capturing and returning from capture.
+                  host.frame = view.bounds
+                  let hole = view.bounds.insetBy(dx: 28, dy: 100)
+                  let ring = UIBezierPath(rect: view.bounds)
+                  ring.append(UIBezierPath(roundedRect: hole, cornerRadius: 56))
+                  CATransaction.begin()
+                  CATransaction.setDisableActions(true)
+                  selfieShade.frame = view.bounds
+                  selfieShade.path = ring.cgPath
+                  selfieShade.shadowPath = ring.cgPath
+                  CATransaction.commit()
                   preview?.frame = host.bounds
                   let size = host.bounds.size
                   let path = UIBezierPath()
@@ -1756,6 +1793,7 @@ jobs:
 
               /// Which controls show: everything while idle, almost nothing while a video records.
               private func paint() {
+                  refreshSelfieShade()
                   let idle = !recording
                   let back = input?.device.position != .front
                   closeButton.isHidden = !idle
