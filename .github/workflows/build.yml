@@ -9,6 +9,8 @@ env:
   APP_NAME: Yasnd Music
   APP_ID: com.yasnd.app
   APP_URL: https://yasnd.com
+  # Never deliver this camera update as an IPA that silently dropped the live camera.
+  REQUIRE_LIVE_CAMERA: "true"
   # "true" lets the app open your pictures and safe with no connection. iPhone only allows that when the app is tied to
   # its own sites, so pages of other sites then open outside the app. Set to "false" to build the app as it was before.
   OFFLINE: "true"
@@ -83,7 +85,7 @@ jobs:
             },
             "plugins": {
               "Keyboard": { "resize": "native" },
-              "PrivacyScreen": { "enable": true },
+              "PrivacyScreen": { "enable": true, "preventScreenshots": false },
               "SplashScreen": { "launchShowDuration": 6000, "launchAutoHide": true, "launchFadeOutDuration": 220, "backgroundColor": "#000000", "showSpinner": false }
             },
             "ios": {
@@ -1428,6 +1430,24 @@ jobs:
               }
           }
 
+          /// Brightness ownership is independent of UIKit so restoration can be checked without an iPhone.
+          struct SelfieLightState {
+              private(set) var originalBrightness: Double?
+              var active: Bool { originalBrightness != nil }
+
+              mutating func begin(front: Bool, enabled: Bool, brightness: Double) -> Bool {
+                  guard front && enabled else { return false }
+                  if originalBrightness == nil { originalBrightness = brightness }
+                  return true
+              }
+
+              mutating func stop() -> Double? {
+                  let saved = originalBrightness
+                  originalBrightness = nil
+                  return saved
+              }
+          }
+
           /// The app's own camera screen: the iPhone's real lenses with smooth zoom, a tap for a photo and a hold for a video.
           /// It only takes the picture; the chat's own screen previews, edits and sends it.
           final class LiveCamera: UIViewController, AVCapturePhotoCaptureDelegate, AVCaptureFileOutputRecordingDelegate {
@@ -1450,6 +1470,8 @@ jobs:
               private var pinchFrom: CGFloat = 1
 
               private var flash = false
+              private var selfieLight = SelfieLightState()
+              private var photoStart: DispatchWorkItem?
               private var grid = false
               private var timer = 0
               private var countdown: Timer?
@@ -1659,11 +1681,55 @@ jobs:
                   ])
 
                   say("Tap for a photo · hold for a video", stay: 3.5)
+                  NotificationCenter.default.addObserver(self, selector: #selector(cameraInactive), name: UIApplication.willResignActiveNotification, object: nil)
                   queue.async { self.configure() }
+              }
+
+              deinit { NotificationCenter.default.removeObserver(self) }
+
+              override func viewWillDisappear(_ animated: Bool) {
+                  super.viewWillDisappear(animated)
+                  cancelPhotoStart()
+                  stopSelfieLight()
+              }
+
+              @objc private func cameraInactive() {
+                  stopCount()
+                  cancelPhotoStart()
+                  stopSelfieLight()
+                  if recording { stopRecording(keep: true) }
+              }
+
+              private func cancelPhotoStart() {
+                  if let pending = photoStart {
+                      pending.cancel()
+                      photoStart = nil
+                      busy = false
+                  }
+              }
+
+              private func startSelfieLight() -> Bool {
+                  let screen = view.window?.windowScene?.screen ?? UIScreen.main
+                  guard selfieLight.begin(front: input?.device.position == .front, enabled: flash, brightness: Double(screen.brightness)) else { return false }
+                  screen.brightness = 1
+                  view.backgroundColor = UIColor.white
+                  view.setNeedsLayout()
+                  view.layoutIfNeeded()
+                  return true
+              }
+
+              private func stopSelfieLight() {
+                  guard let saved = selfieLight.stop() else { return }
+                  let screen = view.window?.windowScene?.screen ?? UIScreen.main
+                  screen.brightness = CGFloat(saved)
+                  view.backgroundColor = UIColor.black
+                  view.setNeedsLayout()
               }
 
               override func viewDidLayoutSubviews() {
                   super.viewDidLayoutSubviews()
+                  // A bright perimeter lights the face without hiding the live preview or covering controls.
+                  host.frame = selfieLight.active ? view.bounds.insetBy(dx: 32, dy: 64) : view.bounds
                   preview?.frame = host.bounds
                   let size = host.bounds.size
                   let path = UIBezierPath()
@@ -1698,7 +1764,9 @@ jobs:
                   flipButton.isHidden = !idle
                   lockMark.isHidden = idle || locked
                   clock.isHidden = idle
-                  flashButton.isHidden = !back
+                  flashButton.isHidden = false
+                  flashButton.accessibilityLabel = back ? "Flash" : "Selfie light"
+                  flashButton.accessibilityValue = flash ? "On" : "Off"
                   flashButton.setImage(symbol(flash ? "bolt.fill" : "bolt.slash.fill"), for: .normal)
                   flashButton.tintColor = flash ? UIColor.systemYellow : UIColor.white
                   gridButton.tintColor = grid ? UIColor.systemYellow : UIColor.white
@@ -1857,7 +1925,13 @@ jobs:
               @objc private func close() { finish(["files": [[String: Any]](), "closed": true]) }
               @objc private func library() { finish(["files": [[String: Any]](), "library": true]) }
 
-              @objc private func toggleFlash() { flash = !flash; tap(); paint() }
+              @objc private func toggleFlash() {
+                  guard !busy, !recording else { return }
+                  flash = !flash
+                  tap()
+                  paint()
+                  if input?.device.position == .front { say(flash ? "Selfie light on" : "Selfie light off") }
+              }
               @objc private func toggleGrid() { grid = !grid; tap(); paint() }
               @objc private func nextTimer() {
                   timer = timer == 0 ? 3 : (timer == 3 ? 10 : 0)
@@ -1993,9 +2067,19 @@ jobs:
                   let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
                   if still.supportedFlashModes.contains(.on), input?.device.hasFlash == true { settings.flashMode = flash ? .on : .off }
                   tap(true)
-                  blink.alpha = 0.7
-                  UIView.animate(withDuration: 0.25, animations: { self.blink.alpha = 0 })
-                  queue.async { self.still.capturePhoto(with: settings, delegate: self) }
+                  let lit = startSelfieLight()
+                  if !lit {
+                      blink.alpha = 0.7
+                      UIView.animate(withDuration: 0.25, animations: { self.blink.alpha = 0 })
+                  }
+                  let capture = DispatchWorkItem { [weak self] in
+                      guard let self = self, self.photoStart != nil, !self.finished, UIApplication.shared.applicationState == .active else { return }
+                      self.photoStart = nil
+                      self.queue.async { self.still.capturePhoto(with: settings, delegate: self) }
+                  }
+                  photoStart = capture
+                  // Give exposure time to adjust to the light before taking the picture.
+                  DispatchQueue.main.asyncAfter(deadline: .now() + (lit ? 0.2 : 0), execute: capture)
               }
 
               func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
@@ -2005,7 +2089,9 @@ jobs:
                       if (try? data.write(to: to)) != nil { kept = to }
                   }
                   DispatchQueue.main.async {
+                      self.stopSelfieLight()
                       self.busy = false
+                      guard !self.finished else { return }
                       if let kept = kept {
                           self.finish(["files": [AppExtrasPlugin.describe(kept)], "ms": 0])
                       } else {
@@ -2044,6 +2130,7 @@ jobs:
                   let to = AppExtrasPlugin.folder().appendingPathComponent(UUID().uuidString + "-video.mov")
                   let withSound = allowed == .authorized
                   let light = flash && input?.device.position != .front
+                  _ = startSelfieLight()
                   queue.async {
                       // The microphone joins only now, so opening the camera never interrupts music.
                       if withSound, self.sound == nil, let mic = AVCaptureDevice.default(for: .audio), let made = try? AVCaptureDeviceInput(device: mic) {
@@ -2060,6 +2147,7 @@ jobs:
               private func stopRecording(keep: Bool) {
                   guard recording else { return }
                   dropped = !keep
+                  stopSelfieLight()
                   queue.async { self.movie.stopRecording() }
               }
 
@@ -2076,6 +2164,7 @@ jobs:
                       }
                   }
                   DispatchQueue.main.async {
+                      self.stopSelfieLight()
                       let seconds = Date().timeIntervalSince(self.began ?? Date())
                       self.recording = false
                       self.locked = false
@@ -2096,6 +2185,8 @@ jobs:
               private func finish(_ answer: [String: Any]) {
                   guard !finished else { return }
                   finished = true
+                  cancelPhotoStart()
+                  stopSelfieLight()
                   stopCount()
                   holdTimer?.invalidate()
                   clockTimer?.invalidate()
@@ -2312,7 +2403,15 @@ jobs:
               build > /tmp/build.log 2>&1
           }
           xcodebuild -version
+          if [ "$REQUIRE_LIVE_CAMERA" = "true" ]; then
+            test "$APP_MORE" = "1" && grep -q 'struct SelfieLightState' App/AppMore.swift || { echo "::error::Selfie light is missing from the generated app."; exit 1; }
+          fi
           BUILT=0; make && BUILT=1
+          if [ "$BUILT" != "1" ] && [ "$REQUIRE_LIVE_CAMERA" = "true" ]; then
+            echo "::error::The selfie-light app did not compile. No fallback IPA will be uploaded."
+            tail -n 80 /tmp/build.log
+            exit 1
+          fi
           MORE_STUB='import Capacitor\nenum AppMore { static func register(_ bridge: CAPBridgeProtocol?) {} }\n'
           if [ "$BUILT" != "1" ] && [ "$APP_MORE" = "1" ]; then
             # The newest abilities are left out first, on their own: everything older stays as it was
