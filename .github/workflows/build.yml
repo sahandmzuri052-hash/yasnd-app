@@ -1478,6 +1478,7 @@ jobs:
               private var photoStart: DispatchWorkItem?
               private var cameraForeground = true
               private let selfieShade = CAShapeLayer()
+              private let selfieGlow = CAShapeLayer()
               private var grid = false
               private var timer = 0
               private var countdown: Timer?
@@ -1575,12 +1576,14 @@ jobs:
                   // below every control, and is already visible before the shutter is tapped.
                   selfieShade.fillColor = UIColor.white.cgColor
                   selfieShade.fillRule = .evenOdd
-                  selfieShade.shadowColor = UIColor.white.cgColor
-                  selfieShade.shadowOpacity = 1
-                  selfieShade.shadowRadius = 16
-                  selfieShade.shadowOffset = .zero
+                  // No layer shadow here: a shadow path ignores the even-odd rule and paints the hole white too.
                   selfieShade.isHidden = true
                   view.layer.addSublayer(selfieShade)
+                  selfieGlow.fillColor = UIColor.clear.cgColor
+                  selfieGlow.strokeColor = UIColor(white: 1, alpha: 0.35).cgColor
+                  selfieGlow.lineWidth = 10
+                  selfieGlow.isHidden = true
+                  view.layer.addSublayer(selfieGlow)
 
                   let twice = UITapGestureRecognizer(target: self, action: #selector(turn))
                   twice.numberOfTapsRequired = 2
@@ -1729,7 +1732,9 @@ jobs:
               private func refreshSelfieShade() {
                   CATransaction.begin()
                   CATransaction.setDisableActions(true)
-                  selfieShade.isHidden = !SelfieLightState.showsSurround(front: input?.device.position == .front, enabled: flash, foreground: cameraForeground)
+                  let hidden = !SelfieLightState.showsSurround(front: input?.device.position == .front, enabled: flash, foreground: cameraForeground)
+                  selfieShade.isHidden = hidden
+                  selfieGlow.isHidden = hidden
                   CATransaction.commit()
               }
 
@@ -1758,14 +1763,18 @@ jobs:
                   super.viewDidLayoutSubviews()
                   // Keep framing identical with light off, on, capturing and returning from capture.
                   host.frame = view.bounds
-                  let hole = view.bounds.insetBy(dx: 28, dy: 100)
+                  let hole = view.bounds.insetBy(dx: 22, dy: 92)
+                  let opening = UIBezierPath(roundedRect: hole, cornerRadius: 56)
                   let ring = UIBezierPath(rect: view.bounds)
-                  ring.append(UIBezierPath(roundedRect: hole, cornerRadius: 56))
+                  // Reversed as well as even-odd, so the opening stays clear under either fill rule.
+                  ring.append(opening.reversing())
+                  ring.usesEvenOddFillRule = true
                   CATransaction.begin()
                   CATransaction.setDisableActions(true)
                   selfieShade.frame = view.bounds
                   selfieShade.path = ring.cgPath
-                  selfieShade.shadowPath = ring.cgPath
+                  selfieGlow.frame = view.bounds
+                  selfieGlow.path = opening.cgPath
                   CATransaction.commit()
                   preview?.frame = host.bounds
                   let size = host.bounds.size
