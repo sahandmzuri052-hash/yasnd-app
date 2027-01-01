@@ -2752,22 +2752,37 @@ jobs:
                       return WidgetLoad(state: .setup, snapshot: nil)
                   }
                   guard let url = URL(string: WidgetLink.base + "/api/public/widget") else { return WidgetLoad(state: .unreachable, snapshot: nil) }
-                  var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
-                  request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
-                  request.setValue("application/json", forHTTPHeaderField: "Accept")
-                  do {
-                      let (data, response) = try await URLSession.shared.data(for: request)
-                      let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                      if status == 200, let snapshot = WidgetSnapshot.read(data) {
-                          UserDefaults.standard.set(data, forKey: last)
-                          return WidgetLoad(state: .ready, snapshot: snapshot)
+                  let kept = cached()
+                  let stale = WidgetLoad(state: kept != nil ? .ready : .unreachable, snapshot: kept)
+                  // A widget has a short wall-clock budget of its own, and an empty box is what it shows when that runs out.
+                  // The ask is cut off well before it, so a slow or dead connection still leaves the widget with its last good answer.
+                  return await withTaskGroup(of: WidgetLoad.self) { group in
+                      group.addTask {
+                          do {
+                              var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+                              request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+                              request.setValue("application/json", forHTTPHeaderField: "Accept")
+                              let (data, response) = try await URLSession.shared.data(for: request)
+                              let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                              if status == 200, let snapshot = WidgetSnapshot.read(data) {
+                                  UserDefaults.standard.set(data, forKey: last)
+                                  return WidgetLoad(state: .ready, snapshot: snapshot)
+                              }
+                              // A refused key or a switched-off app: nothing older is left on the widget either.
+                              UserDefaults.standard.removeObject(forKey: last)
+                              return WidgetLoad(state: status == 401 ? .setup : .refused, snapshot: nil)
+                          } catch {
+                              if let kept = cached() { return WidgetLoad(state: .ready, snapshot: kept) }
+                              return WidgetLoad(state: .unreachable, snapshot: nil)
+                          }
                       }
-                      // A refused key or a switched-off app: nothing older is left on the widget either.
-                      UserDefaults.standard.removeObject(forKey: last)
-                      return WidgetLoad(state: status == 401 ? .setup : .refused, snapshot: nil)
-                  } catch {
-                      if let kept = cached() { return WidgetLoad(state: .ready, snapshot: kept) }
-                      return WidgetLoad(state: .unreachable, snapshot: nil)
+                      group.addTask {
+                          try? await Task.sleep(nanoseconds: 9_000_000_000)
+                          return stale
+                      }
+                      let first = await group.next() ?? stale
+                      group.cancelAll()
+                      return first
                   }
               }
           }
@@ -2849,14 +2864,14 @@ jobs:
 
               private var title: String {
                   switch state {
-                  case .setup: return "Turn on widgets"
+                  case .setup: return "Paste your widget code"
                   case .refused: return "Not available"
                   default: return "No connection"
                   }
               }
               private var detail: String {
                   switch state {
-                  case .setup: return "Open Yasnd, then Settings, and turn on Home Screen widgets."
+                  case .setup: return "Open Yasnd, go to Settings, copy the code under Home Screen widgets, then hold this widget, tap Edit Widget and paste it under Widget code."
                   case .refused: return "Yasnd is not answering right now."
                   default: return "This fills in when your iPhone is back online."
                   }
@@ -2914,20 +2929,25 @@ jobs:
               let now: Date
 
               var body: some View {
-                  VStack(alignment: .leading, spacing: 1) {
-                      HStack(alignment: .center) {
+                  VStack(alignment: .leading, spacing: 2) {
+                      HStack(alignment: .center, spacing: 6) {
                           Image(systemName: streak.count > 0 ? "flame.fill" : "flame")
-                              .font(.system(size: 22, weight: .semibold))
+                              .font(.system(size: 15, weight: .semibold))
                               .foregroundStyle(streak.count > 0 ? Ink.flame : Ink.dim)
                               .widgetAccentable()
+                          Text(who ?? "Your streak")
+                              .font(.footnote.weight(.semibold))
+                              .foregroundStyle(.white)
+                              .lineLimit(1)
+                              .minimumScaleFactor(0.75)
                           Spacer(minLength: 0)
                           SentDots(streak: streak)
                       }
                       Spacer(minLength: 0)
                       Text("\(streak.count)")
-                          .font(.system(size: 46, weight: .bold, design: .rounded))
+                          .font(.system(size: 52, weight: .bold, design: .rounded))
                           .foregroundStyle(.white)
-                          .minimumScaleFactor(0.6)
+                          .minimumScaleFactor(0.5)
                           .lineLimit(1)
                       Text("day streak")
                           .font(.caption.weight(.semibold))
