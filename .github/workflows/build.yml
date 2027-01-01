@@ -2713,7 +2713,7 @@ jobs:
           cat > $WDIR/WidgetViews.swift <<'SWIFT'
           import WidgetKit
           import SwiftUI
-          import AppIntents
+          import CryptoKit
 
           /// Where a widget finds its key and its summary.
           enum WidgetLink {
@@ -2735,10 +2735,35 @@ jobs:
           enum WidgetStore {
               private static let last = "widgetLast"
 
-              static func key(code: String?) -> String? {
-                  if let kept = UserDefaults(suiteName: WidgetLink.group)?.string(forKey: "widgetKey"), !kept.isEmpty { return kept }
-                  let typed = (code ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                  return typed.isEmpty ? nil : typed
+              private static let own = "widgetOwnCode"
+              private static let letters = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+
+              /// The key the app left in shared storage, when this build was signed with it.
+              static func handed() -> String? {
+                  guard let kept = UserDefaults(suiteName: WidgetLink.group)?.string(forKey: "widgetKey"), !kept.isEmpty else { return nil }
+                  return kept
+              }
+
+              /// This iPhone's own widget code: made once, kept inside the widgets, typed into the app to link them.
+              static func code() -> String {
+                  if let kept = UserDefaults.standard.string(forKey: own), kept.count == 12 { return kept }
+                  let made = String((0..<12).map { _ in letters[Int.random(in: 0..<32)] })
+                  UserDefaults.standard.set(made, forKey: own)
+                  return made
+              }
+
+              /// The code as shown: three groups of four.
+              static func shownCode() -> String {
+                  let text = Array(code())
+                  return [String(text[0..<4]), String(text[4..<8]), String(text[8..<12])].joined(separator: "-")
+              }
+
+              /// The key worked out from the code, the same way the server does it when the code is typed into the app.
+              static func key() -> String {
+                  if let kept = handed() { return kept }
+                  let digest = SHA256.hash(data: Data(("yasnd-widget:" + code()).utf8))
+                  let text = Data(digest).base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+                  return "yw_" + text
               }
 
               static func cached() -> WidgetSnapshot? {
@@ -2746,11 +2771,8 @@ jobs:
                   return WidgetSnapshot.read(data)
               }
 
-              static func load(code: String?) async -> WidgetLoad {
-                  guard let key = key(code: code) else {
-                      UserDefaults.standard.removeObject(forKey: last)
-                      return WidgetLoad(state: .setup, snapshot: nil)
-                  }
+              static func load() async -> WidgetLoad {
+                  let key = WidgetStore.key()
                   guard let url = URL(string: WidgetLink.base + "/api/public/widget") else { return WidgetLoad(state: .unreachable, snapshot: nil) }
                   let kept = cached()
                   let stale = WidgetLoad(state: kept != nil ? .ready : .unreachable, snapshot: kept)
@@ -2787,43 +2809,38 @@ jobs:
               }
           }
 
-          /// What Edit Widget offers.
-          struct YasndWidgetIntent: WidgetConfigurationIntent {
-              static var title: LocalizedStringResource { "Yasnd" }
-              static var description: IntentDescription { "Your streak and plans. Never messages or photos." }
-
-              @Parameter(title: "Hide names", default: false)
-              var hideNames: Bool
-
-              @Parameter(title: "Widget code")
-              var code: String?
-          }
-
           struct YasndEntry: TimelineEntry, Sendable {
               let date: Date
               let load: WidgetLoad
               let hide: Bool
           }
 
-          struct YasndProvider: AppIntentTimelineProvider {
+          /// Nothing to set up on the widget itself: widgets with an Edit Widget form never started on a re-signed app.
+          struct YasndProvider: TimelineProvider {
               func placeholder(in context: Context) -> YasndEntry {
                   let now = Date()
                   return YasndEntry(date: now, load: WidgetLoad(state: .ready, snapshot: WidgetRules.sample(now)), hide: true)
               }
 
-              func snapshot(for configuration: YasndWidgetIntent, in context: Context) async -> YasndEntry {
-                  if context.isPreview { return placeholder(in: context) }
-                  let load = await WidgetStore.load(code: configuration.code)
-                  return YasndEntry(date: Date(), load: load, hide: configuration.hideNames)
+              func getSnapshot(in context: Context, completion: @escaping (YasndEntry) -> Void) {
+                  if context.isPreview { completion(placeholder(in: context)); return }
+                  Task {
+                      let load = await WidgetStore.load()
+                      completion(YasndEntry(date: Date(), load: load, hide: false))
+                  }
               }
 
-              func timeline(for configuration: YasndWidgetIntent, in context: Context) async -> Timeline<YasndEntry> {
-                  let now = Date()
-                  let load = await WidgetStore.load(code: configuration.code)
-                  var moments: [Date] = [now]
-                  if let snapshot = load.snapshot { moments.append(contentsOf: WidgetRules.moments(snapshot, from: now)) }
-                  let entries = moments.map { YasndEntry(date: $0, load: load, hide: configuration.hideNames) }
-                  return Timeline(entries: entries, policy: .after(now.addingTimeInterval(load.state == .ready ? 900 : 1800)))
+              func getTimeline(in context: Context, completion: @escaping (Timeline<YasndEntry>) -> Void) {
+                  Task {
+                      let now = Date()
+                      let load = await WidgetStore.load()
+                      var moments: [Date] = [now]
+                      if let snapshot = load.snapshot { moments.append(contentsOf: WidgetRules.moments(snapshot, from: now)) }
+                      let entries = moments.map { YasndEntry(date: $0, load: load, hide: false) }
+                      // An unlinked widget asks again soon, so it fills in shortly after its code is typed into the app.
+                      let wait: TimeInterval = load.state == .ready ? 900 : (load.state == .setup ? 300 : 1800)
+                      completion(Timeline(entries: entries, policy: .after(now.addingTimeInterval(wait))))
+                  }
               }
           }
 
@@ -2864,14 +2881,14 @@ jobs:
 
               private var title: String {
                   switch state {
-                  case .setup: return "Paste your widget code"
+                  case .setup: return "Link this widget"
                   case .refused: return "Not available"
                   default: return "No connection"
                   }
               }
               private var detail: String {
                   switch state {
-                  case .setup: return "Open Yasnd, go to Settings, copy the code under Home Screen widgets, then hold this widget, tap Edit Widget and paste it under Widget code."
+                  case .setup: return "In Yasnd: Settings, Notifications, Home Screen widgets. Type this code:"
                   case .refused: return "Yasnd is not answering right now."
                   default: return "This fills in when your iPhone is back online."
                   }
@@ -2887,6 +2904,7 @@ jobs:
                       VStack(alignment: .leading, spacing: 1) {
                           Label("Yasnd", systemImage: "flame").font(.headline)
                           Text(title).font(.caption)
+                          if state == .setup { Text(WidgetStore.shownCode()).font(.caption.monospaced().weight(.semibold)) }
                       }
                       .frame(maxWidth: .infinity, alignment: .leading)
                   default:
@@ -2895,6 +2913,13 @@ jobs:
                           Spacer(minLength: 0)
                           Text(title).font(.headline).foregroundStyle(.white)
                           Text(detail).font(.caption2).foregroundStyle(Ink.dim).lineLimit(3)
+                          if state == .setup {
+                              Text(WidgetStore.shownCode())
+                                  .font(.footnote.monospaced().weight(.bold))
+                                  .foregroundStyle(.white)
+                                  .lineLimit(1)
+                                  .minimumScaleFactor(0.6)
+                          }
                       }
                       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                   }
@@ -3160,7 +3185,7 @@ jobs:
 
           struct StreakWidget: Widget {
               var body: some WidgetConfiguration {
-                  AppIntentConfiguration(kind: "YasndStreak", intent: YasndWidgetIntent.self, provider: YasndProvider()) { entry in
+                  StaticConfiguration(kind: "YasndStreak", provider: YasndProvider()) { entry in
                       Gate(entry: entry, place: nil) { _, streak, who in StreakBlock(streak: streak, who: who, now: entry.date) }
                   }
                   .configurationDisplayName("Streak")
@@ -3171,7 +3196,7 @@ jobs:
 
           struct StreakPlanWidget: Widget {
               var body: some WidgetConfiguration {
-                  AppIntentConfiguration(kind: "YasndStreakPlan", intent: YasndWidgetIntent.self, provider: YasndProvider()) { entry in
+                  StaticConfiguration(kind: "YasndStreakPlan", provider: YasndProvider()) { entry in
                       Gate(entry: entry, place: nil) { snapshot, streak, who in StreakPlanView(snapshot: snapshot, streak: streak, who: who, now: entry.date) }
                   }
                   .configurationDisplayName("Streak and next plan")
@@ -3182,7 +3207,7 @@ jobs:
 
           struct TodayWidget: Widget {
               var body: some WidgetConfiguration {
-                  AppIntentConfiguration(kind: "YasndToday", intent: YasndWidgetIntent.self, provider: YasndProvider()) { entry in
+                  StaticConfiguration(kind: "YasndToday", provider: YasndProvider()) { entry in
                       Gate(entry: entry, place: nil) { snapshot, streak, who in TodayView(snapshot: snapshot, streak: streak, who: who, now: entry.date) }
                   }
                   .configurationDisplayName("Today")
@@ -3193,45 +3218,12 @@ jobs:
 
           struct LockStreakWidget: Widget {
               var body: some WidgetConfiguration {
-                  AppIntentConfiguration(kind: "YasndLock", intent: YasndWidgetIntent.self, provider: YasndProvider()) { entry in
+                  StaticConfiguration(kind: "YasndLock", provider: YasndProvider()) { entry in
                       Gate(entry: entry, place: nil) { snapshot, streak, _ in LockStreakView(snapshot: snapshot, streak: streak, now: entry.date) }
                   }
                   .configurationDisplayName("Streak status")
                   .description("Your streak and today's status on the Lock Screen. No names.")
                   .supportedFamilies([.accessoryCircular, .accessoryRectangular, .accessoryInline])
-              }
-          }
-
-          // A widget with nothing to set up and nothing to fetch. If this one draws and the others stay empty, the fault is in
-          // their setup; if this one stays empty too, iPhone is not starting the widget part at all.
-          struct CheckEntry: TimelineEntry { let date: Date; let shared: Bool }
-
-          struct CheckProvider: TimelineProvider {
-              private func entry() -> CheckEntry {
-                  let kept = UserDefaults(suiteName: WidgetLink.group)?.string(forKey: "widgetKey") ?? ""
-                  return CheckEntry(date: Date(), shared: !kept.isEmpty)
-              }
-              func placeholder(in context: Context) -> CheckEntry { return CheckEntry(date: Date(), shared: false) }
-              func getSnapshot(in context: Context, completion: @escaping (CheckEntry) -> Void) { completion(entry()) }
-              func getTimeline(in context: Context, completion: @escaping (Timeline<CheckEntry>) -> Void) {
-                  completion(Timeline(entries: [entry()], policy: .after(Date().addingTimeInterval(900))))
-              }
-          }
-
-          struct CheckWidget: Widget {
-              var body: some WidgetConfiguration {
-                  StaticConfiguration(kind: "YasndCheck", provider: CheckProvider()) { entry in
-                      VStack(alignment: .leading, spacing: 6) {
-                          Text("Widgets work").font(.headline).foregroundStyle(.white)
-                          Text(entry.date, style: .time).font(.subheadline).foregroundStyle(.white.opacity(0.7))
-                          Text(entry.shared ? "Key from app: yes" : "Key from app: no").font(.caption).foregroundStyle(.white.opacity(0.7))
-                      }
-                      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                      .containerBackground(for: .widget) { Color.black }
-                  }
-                  .configurationDisplayName("Widget check")
-                  .description("Shows whether widgets can run on this iPhone.")
-                  .supportedFamilies([.systemSmall])
               }
           }
 
@@ -3242,7 +3234,6 @@ jobs:
                   StreakPlanWidget()
                   TodayWidget()
                   LockStreakWidget()
-                  CheckWidget()
               }
           }
           SWIFT
