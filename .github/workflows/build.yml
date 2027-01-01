@@ -2866,6 +2866,13 @@ jobs:
               static let faint = Color.white.opacity(0.14)
           }
 
+          /// Home Screen widgets stay monochrome apart from the small streak flame.
+          enum HomeInk {
+              static let flame = Color(red: 1.0, green: 0.62, blue: 0.28)
+              static let dim = Color(white: 0.65)
+              static let faint = Color(white: 0.18)
+          }
+
           struct Backdrop: View {
               var body: some View {
                   LinearGradient(colors: [Ink.top, Ink.bottom], startPoint: .topLeading, endPoint: .bottomTrailing)
@@ -2877,8 +2884,8 @@ jobs:
               let streak: WidgetSnapshot.Streak
               var body: some View {
                   HStack(spacing: 5) {
-                      Circle().fill(streak.mine ? Ink.flame : Ink.faint).frame(width: 9, height: 9)
-                      Circle().fill(streak.theirs ? Ink.flame : Ink.faint).frame(width: 9, height: 9)
+                      Circle().fill(streak.mine ? Color.white : HomeInk.faint).frame(width: 9, height: 9)
+                      Circle().fill(streak.theirs ? Color.white : HomeInk.faint).frame(width: 9, height: 9)
                   }
                   .accessibilityElement()
                   .accessibilityLabel("\(WidgetRules.sentCount(streak)) of 2 sent today")
@@ -2942,6 +2949,7 @@ jobs:
               let entry: YasndEntry
               let place: String?
               @ViewBuilder let content: (WidgetSnapshot, WidgetSnapshot.Streak, String?) -> Content
+              @Environment(\.widgetFamily) private var family
 
               var body: some View {
                   Group {
@@ -2953,7 +2961,12 @@ jobs:
                           Notice(state: entry.load.state).widgetURL(WidgetRules.link("chat"))
                       }
                   }
-                  .containerBackground(for: .widget) { Backdrop() }
+                  .containerBackground(for: .widget) {
+                      switch family {
+                      case .systemSmall, .systemMedium, .systemLarge: Color.black
+                      default: Backdrop()
+                      }
+                  }
               }
           }
 
@@ -2969,7 +2982,7 @@ jobs:
                       HStack(alignment: .center, spacing: 6) {
                           Image(systemName: streak.count > 0 ? "flame.fill" : "flame")
                               .font(.system(size: 15, weight: .semibold))
-                              .foregroundStyle(streak.count > 0 ? Ink.flame : Ink.dim)
+                              .foregroundStyle(streak.count > 0 ? HomeInk.flame : HomeInk.dim)
                               .widgetAccentable()
                           Text(who ?? "Your streak")
                               .font(.footnote.weight(.semibold))
@@ -2991,12 +3004,12 @@ jobs:
                       if WidgetRules.ending(streak, at: now) {
                           Text("Ends in \(WidgetRules.date(streak.endsAt), style: .relative)")
                               .font(.caption2.weight(.semibold))
-                              .foregroundStyle(Ink.flame)
+                              .foregroundStyle(HomeInk.dim)
                               .lineLimit(1)
                       } else {
                           Text(WidgetRules.line(streak, who: who))
                               .font(.caption2)
-                              .foregroundStyle(Ink.dim)
+                              .foregroundStyle(HomeInk.dim)
                               .lineLimit(2)
                               .minimumScaleFactor(0.85)
                       }
@@ -3015,24 +3028,24 @@ jobs:
                   VStack(alignment: .leading, spacing: 2) {
                       Label("Next plan", systemImage: "calendar")
                           .font(.caption2.weight(.semibold))
-                          .foregroundStyle(Ink.pink)
+                          .foregroundStyle(HomeInk.dim)
                       Spacer(minLength: 0)
                       if let plan = plan {
                           let when = WidgetRules.date(plan.at)
                           Text(plan.title).font(.headline).foregroundStyle(.white).lineLimit(2)
                           Text(when, format: .dateTime.weekday(.abbreviated).day().month(.abbreviated).hour().minute())
-                              .font(.caption).foregroundStyle(Ink.dim).lineLimit(1)
+                              .font(.caption).foregroundStyle(HomeInk.dim).lineLimit(1)
                           if when > now {
                               Text("In \(when, style: .relative)").font(.caption2.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
                           } else {
                               Text("Now").font(.caption2.weight(.semibold)).foregroundStyle(.white)
                           }
                           if let place = plan.place, !place.isEmpty {
-                              Label(place, systemImage: "mappin.and.ellipse").font(.caption2).foregroundStyle(Ink.dim).lineLimit(1)
+                              Label(place, systemImage: "mappin.and.ellipse").font(.caption2).foregroundStyle(HomeInk.dim).lineLimit(1)
                           }
                       } else {
                           Text("Nothing planned").font(.headline).foregroundStyle(.white)
-                          Text("Tap to add a plan").font(.caption2).foregroundStyle(Ink.dim)
+                          Text("Tap to add a plan").font(.caption2).foregroundStyle(HomeInk.dim)
                       }
                   }
                   .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -3048,7 +3061,7 @@ jobs:
               var body: some View {
                   HStack(spacing: 14) {
                       Link(destination: WidgetRules.link(WidgetRules.streakPlace(streak))) { StreakBlock(streak: streak, who: who, now: now) }
-                      Rectangle().fill(Ink.faint).frame(width: 1)
+                      Rectangle().fill(HomeInk.faint).frame(width: 1)
                       Link(destination: WidgetRules.link("plans")) { PlanBlock(plan: WidgetRules.plan(snapshot, at: now), now: now) }
                   }
               }
@@ -3062,12 +3075,12 @@ jobs:
 
               var body: some View {
                   VStack(alignment: .leading, spacing: 0) {
-                      Text(name).font(.caption2.weight(.semibold)).foregroundStyle(Ink.dim).lineLimit(1)
+                      Text(name).font(.caption2.weight(.semibold)).foregroundStyle(HomeInk.dim).lineLimit(1)
                       if let song = song {
                           Text(song.title).font(.subheadline.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
-                          if !song.artist.isEmpty { Text(song.artist).font(.caption2).foregroundStyle(Ink.dim).lineLimit(1) }
+                          if !song.artist.isEmpty { Text(song.artist).font(.caption2).foregroundStyle(HomeInk.dim).lineLimit(1) }
                       } else {
-                          Text("Not listening").font(.subheadline).foregroundStyle(Ink.dim).lineLimit(1)
+                          Text("Not listening").font(.subheadline).foregroundStyle(HomeInk.dim).lineLimit(1)
                       }
                   }
                   .frame(maxWidth: .infinity, alignment: .leading)
@@ -3083,17 +3096,17 @@ jobs:
               var body: some View {
                   HStack(spacing: 14) {
                       StreakBlock(streak: streak, who: who, now: now)
-                      Rectangle().fill(Ink.faint).frame(width: 1)
+                      Rectangle().fill(HomeInk.faint).frame(width: 1)
                       VStack(alignment: .leading, spacing: 4) {
                           Label("Listening now", systemImage: "music.note")
                               .font(.caption2.weight(.semibold))
-                              .foregroundStyle(Ink.pink)
+                              .foregroundStyle(HomeInk.dim)
                           Spacer(minLength: 0)
                           SongRow(name: who ?? "Them", song: snapshot.playing?.theirs)
                           SongRow(name: "You", song: snapshot.playing?.mine)
                           Spacer(minLength: 0)
                           // A widget is refreshed by iPhone every so often, so it says how old its answer is.
-                          Text("As of \(WidgetRules.date(snapshot.at), style: .time)").font(.caption2).foregroundStyle(Ink.dim).lineLimit(1)
+                          Text("As of \(WidgetRules.date(snapshot.at), style: .time)").font(.caption2).foregroundStyle(HomeInk.dim).lineLimit(1)
                       }
                       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                   }
@@ -3114,10 +3127,10 @@ jobs:
                           .font(.system(size: 15, weight: .semibold))
                           .foregroundStyle(tint)
                           .frame(width: 30, height: 30)
-                          .background(Circle().fill(Ink.faint))
+                          .background(Circle().fill(HomeInk.faint))
                       VStack(alignment: .leading, spacing: 1) {
                           Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
-                          detail().font(.caption2).foregroundStyle(Ink.dim).lineLimit(1)
+                          detail().font(.caption2).foregroundStyle(HomeInk.dim).lineLimit(1)
                       }
                       Spacer(minLength: 0)
                   }
@@ -3144,23 +3157,23 @@ jobs:
                           Text("Today").font(.title3.weight(.bold)).foregroundStyle(.white)
                           Spacer(minLength: 0)
                           if let together = snapshot.together {
-                              Text("Day \(together) together").font(.caption.weight(.semibold)).foregroundStyle(Ink.pink)
+                              Text("Day \(together) together").font(.caption.weight(.semibold)).foregroundStyle(HomeInk.dim)
                           }
                       }
                       Link(destination: WidgetRules.link(WidgetRules.streakPlace(streak))) {
                           VStack(alignment: .leading, spacing: 6) {
                               HStack(alignment: .center, spacing: 10) {
                                   Image(systemName: streak.count > 0 ? "flame.fill" : "flame")
-                                      .font(.system(size: 26, weight: .semibold))
-                                      .foregroundStyle(streak.count > 0 ? Ink.flame : Ink.dim)
+                                      .font(.system(size: 18, weight: .semibold))
+                                      .foregroundStyle(streak.count > 0 ? HomeInk.flame : HomeInk.dim)
                                       .widgetAccentable()
                                   Text("\(streak.count)").font(.system(size: 38, weight: .bold, design: .rounded)).foregroundStyle(.white)
                                   VStack(alignment: .leading, spacing: 1) {
                                       Text("day streak").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
                                       if WidgetRules.ending(streak, at: now) {
-                                          Text("Ends in \(WidgetRules.date(streak.endsAt), style: .relative)").font(.caption2.weight(.semibold)).foregroundStyle(Ink.flame).lineLimit(1)
+                                          Text("Ends in \(WidgetRules.date(streak.endsAt), style: .relative)").font(.caption2.weight(.semibold)).foregroundStyle(HomeInk.dim).lineLimit(1)
                                       } else {
-                                          Text(WidgetRules.line(streak, who: who)).font(.caption2).foregroundStyle(Ink.dim).lineLimit(1)
+                                          Text(WidgetRules.line(streak, who: who)).font(.caption2).foregroundStyle(HomeInk.dim).lineLimit(1)
                                       }
                                   }
                                   Spacer(minLength: 0)
@@ -3168,27 +3181,26 @@ jobs:
                               }
                               if let milestone = WidgetRules.milestone(streak) {
                                   HStack(spacing: 8) {
-                                      ProgressView(value: WidgetRules.progress(streak)).tint(Ink.flame)
-                                      Text(milestone).font(.caption2.weight(.semibold)).foregroundStyle(Ink.dim).fixedSize()
+                                      ProgressView(value: WidgetRules.progress(streak)).tint(.white)
+                                      Text(milestone).font(.caption2.weight(.semibold)).foregroundStyle(HomeInk.dim).fixedSize()
                                   }
                               }
                           }
-                          .padding(12)
-                          .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Ink.faint))
+                          .padding(.vertical, 8)
                       }
                       Link(destination: WidgetRules.link("plans")) {
                           if let plan = WidgetRules.plan(snapshot, at: now) {
                               let when = WidgetRules.date(plan.at)
-                              TodayRow(icon: "calendar", tint: Ink.pink, title: plan.title) {
+                              TodayRow(icon: "calendar", tint: HomeInk.dim, title: plan.title) {
                                   if when > now { Text("In \(when, style: .relative)") } else { Text("Now") }
                               }
                           } else {
-                              TodayRow(icon: "calendar", tint: Ink.pink, title: "Nothing planned") { Text("Tap to add a plan") }
+                              TodayRow(icon: "calendar", tint: HomeInk.dim, title: "Nothing planned") { Text("Tap to add a plan") }
                           }
                       }
                       if let night = snapshot.night {
                           Link(destination: WidgetRules.link("movies")) {
-                              TodayRow(icon: "popcorn.fill", tint: Ink.flame, title: "Watch night: \(night.title)") { Text(ready(night)) }
+                              TodayRow(icon: "popcorn.fill", tint: HomeInk.dim, title: "Watch night: \(night.title)") { Text(ready(night)) }
                           }
                       }
                       Link(destination: WidgetRules.link("chat")) {
