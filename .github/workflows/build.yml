@@ -11,6 +11,8 @@ env:
   APP_URL: https://yasnd.com
   # Never deliver this camera update as an IPA that silently dropped the live camera.
   REQUIRE_LIVE_CAMERA: "true"
+  # Never deliver the widget update as an IPA that silently left the widgets out.
+  REQUIRE_WIDGETS: "true"
   # "true" lets the app open your pictures and safe with no connection. iPhone only allows that when the app is tied to
   # its own sites, so pages of other sites then open outside the app. Set to "false" to build the app as it was before.
   OFFLINE: "true"
@@ -287,6 +289,7 @@ jobs:
                   GlassExtras.register(bridge)
                   AppExtras.register(bridge)
                   AppMore.register(bridge)
+                  AppWidgets.register(bridge)
               }
           }
           SWIFT
@@ -2334,12 +2337,107 @@ jobs:
               }
           }
           SWIFT
+          # The app's side of the Home Screen widgets: it keeps their key where they can read it and opens the place a
+          # tapped widget asked for. The widgets themselves are added in their own step further down.
+          cat > $APPDIR/AppWidgets.swift <<'SWIFT'
+          import UIKit
+          import Capacitor
+          import WidgetKit
+
+          /// The page's side of the Home Screen widgets: it hands over the widgets' key and asks for a redraw. A tap on a widget
+          /// arrives here as an address and is passed on as one of the app's places, exactly like a shortcut on the icon.
+          @objc(AppWidgetsPlugin)
+          public class AppWidgetsPlugin: CAPPlugin, CAPBridgedPlugin {
+              public let identifier = "AppWidgetsPlugin"
+              public let jsName = "AppWidgets"
+              public let pluginMethods: [CAPPluginMethod] = [
+                  CAPPluginMethod(name: "capabilities", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "set", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "clear", returnType: CAPPluginReturnPromise),
+                  CAPPluginMethod(name: "reload", returnType: CAPPluginReturnPromise)
+              ]
+
+              static let group = "__APP_GROUP__"
+              static let places = ["chat", "camera", "plans", "movies"]
+              private static var heard = false
+              private var started = false
+
+              /// The storage the app and its widgets share; none when this build was signed without it.
+              static func shared() -> UserDefaults? {
+                  guard FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) != nil else { return nil }
+                  return UserDefaults(suiteName: group)
+              }
+
+              static func place(of url: URL) -> String? {
+                  guard url.scheme == "yasnd", url.host == "open" else { return nil }
+                  let asked = url.lastPathComponent
+                  return places.contains(asked) ? asked : nil
+              }
+
+              func start() {
+                  if started { return }
+                  started = true
+                  NotificationCenter.default.addObserver(self, selector: #selector(opened(_:)), name: Notification.Name("CapacitorOpenURLNotification"), object: nil)
+              }
+
+              override public func load() { start() }
+
+              @objc private func opened(_ note: Notification) {
+                  guard let info = note.object as? [String: Any], let url = info["url"] as? URL, let place = AppWidgetsPlugin.place(of: url) else { return }
+                  AppWidgetsPlugin.heard = true
+                  DispatchQueue.main.async { AppInbox.open(place) }
+              }
+
+              @objc func capabilities(_ call: CAPPluginCall) {
+                  start()
+                  DispatchQueue.main.async {
+                      // A widget tap that opened the app before this ability was listening is still remembered by the app itself.
+                      if !AppWidgetsPlugin.heard, let first = ApplicationDelegateProxy.shared.lastURL, let place = AppWidgetsPlugin.place(of: first) {
+                          AppWidgetsPlugin.heard = true
+                          AppInbox.open(place)
+                      }
+                      let store = AppWidgetsPlugin.shared()
+                      let key = store?.string(forKey: "widgetKey") ?? ""
+                      call.resolve(["version": 1, "widgets": true, "shared": store != nil, "hasKey": !key.isEmpty])
+                  }
+              }
+
+              @objc func set(_ call: CAPPluginCall) {
+                  guard let key = call.getString("key"), key.hasPrefix("yw_"), key.count == 46 else { call.reject("no key"); return }
+                  guard let store = AppWidgetsPlugin.shared() else { call.resolve(["kept": false]); return }
+                  store.set(key, forKey: "widgetKey")
+                  WidgetCenter.shared.reloadAllTimelines()
+                  call.resolve(["kept": true])
+              }
+
+              @objc func clear(_ call: CAPPluginCall) {
+                  AppWidgetsPlugin.shared()?.removeObject(forKey: "widgetKey")
+                  WidgetCenter.shared.reloadAllTimelines()
+                  call.resolve()
+              }
+
+              @objc func reload(_ call: CAPPluginCall) {
+                  WidgetCenter.shared.reloadAllTimelines()
+                  call.resolve()
+              }
+          }
+
+          /// Adds this ability to what the page can ask for.
+          enum AppWidgets {
+              static func register(_ bridge: CAPBridgeProtocol?) {
+                  let plugin = AppWidgetsPlugin()
+                  bridge?.registerPluginInstance(plugin)
+                  plugin.start()
+              }
+          }
+          SWIFT
+          sed -i '' "s|__APP_GROUP__|group.${APP_ID}|" $APPDIR/AppWidgets.swift
           undo() {
             echo "::warning::Apple's tab bar could not be added ($1); building without it"
             cp /tmp/project.pbxproj.bak ios/App/App.xcodeproj/project.pbxproj
             cp /tmp/Main.storyboard.bak $APPDIR/Base.lproj/Main.storyboard
             cp /tmp/AppDelegate.swift.bak $APPDIR/AppDelegate.swift
-            rm -f $APPDIR/GlassTabs.swift $APPDIR/GlassPieces.swift $APPDIR/AppExtras.swift $APPDIR/AppMore.swift
+            rm -f $APPDIR/GlassTabs.swift $APPDIR/GlassPieces.swift $APPDIR/AppExtras.swift $APPDIR/AppMore.swift $APPDIR/AppWidgets.swift
           }
           ruby -e "require 'xcodeproj'" 2>/dev/null || gem install xcodeproj --user-install >/dev/null 2>&1 || sudo gem install xcodeproj >/dev/null 2>&1 || true
           cat > /tmp/addfile.rb <<'RUBY'
@@ -2347,7 +2445,7 @@ jobs:
           project = Xcodeproj::Project.open('ios/App/App.xcodeproj')
           target = project.targets.find { |t| t.name == 'App' } or abort('no App target')
           group = project.main_group.find_subpath('App', false) or abort('no App group')
-          target.add_file_references([group.new_reference('GlassTabs.swift'), group.new_reference('GlassPieces.swift'), group.new_reference('AppExtras.swift'), group.new_reference('AppMore.swift')])
+          target.add_file_references([group.new_reference('GlassTabs.swift'), group.new_reference('GlassPieces.swift'), group.new_reference('AppExtras.swift'), group.new_reference('AppMore.swift'), group.new_reference('AppWidgets.swift')])
           project.save
           RUBY
           if ! ruby /tmp/addfile.rb; then undo "project file"; exit 0; fi
@@ -2359,6 +2457,7 @@ jobs:
           grep -q 'AppInbox.spotlight' $APPDIR/AppDelegate.swift || echo "::warning::iPhone search results will open the app without going to their place"
           echo "APP_EXTRAS=1" >> "$GITHUB_ENV"
           echo "APP_MORE=1" >> "$GITHUB_ENV"
+          echo "APP_WIDGETS=1" >> "$GITHUB_ENV"
 
       - name: Icon and launch screen
         working-directory: app
@@ -2438,6 +2537,728 @@ jobs:
           fi
           npx cap sync ios
 
+      - name: Home Screen widgets
+        working-directory: app
+        run: |
+          # Four widgets in a part of their own beside the app: a small streak, a medium streak and next plan, a large
+          # Today, and a Lock Screen streak. They ask the site for a small summary with a key of their own and are never
+          # told a message or a picture.
+          fail() {
+            if [ "$REQUIRE_WIDGETS" = "true" ]; then echo "::error::The widgets could not be added ($1)."; exit 1; fi
+            echo "::warning::The widgets could not be added ($1); building without them"
+            echo "APP_WIDGETS=0" >> "$GITHUB_ENV"
+            exit 0
+          }
+          if [ "$APP_WIDGETS" != "1" ]; then fail "the app's own part is missing"; fi
+          WDIR=ios/App/YasndWidgets
+          mkdir -p $WDIR
+          cp ios/App/App.xcodeproj/project.pbxproj /tmp/project.pbxproj.prewidgets
+          cat > $WDIR/WidgetCore.swift <<'SWIFT'
+          import Foundation
+
+          /// What the server tells a widget: numbers, a plan's own name and a film title. Never a message and never a picture.
+          struct WidgetSnapshot: Codable, Equatable, Sendable {
+              struct Streak: Codable, Equatable, Sendable {
+                  var count: Int
+                  var best: Int
+                  var mine: Bool
+                  var theirs: Bool
+                  /// When today ends for the streak, in milliseconds.
+                  var endsAt: Double
+                  var nextAt: Int?
+                  var togo: Int?
+                  var recoverable: Int
+              }
+              struct Plan: Codable, Equatable, Sendable {
+                  var title: String
+                  var at: Double
+                  var place: String?
+              }
+              struct Night: Codable, Equatable, Sendable {
+                  var title: String
+                  var at: Double?
+                  var mine: Bool
+                  var theirs: Bool
+              }
+              var v: Int
+              var at: Double
+              var partner: String
+              var streak: Streak
+              var plan: Plan?
+              var together: Int?
+              var night: Night?
+              var unread: Int
+
+              /// Only an answer in the shape this build knows is shown.
+              static func read(_ data: Data) -> WidgetSnapshot? {
+                  guard let found = try? JSONDecoder().decode(WidgetSnapshot.self, from: data), found.v == 1 else { return nil }
+                  return found
+              }
+          }
+
+          /// The rules every widget shares. No drawing here, so they can be checked without an iPhone.
+          enum WidgetRules {
+              static let day: Double = 86_400_000
+              static let warn: Double = 4 * 3_600_000
+              static let places = ["chat", "camera", "plans", "movies"]
+
+              static func ms(_ date: Date) -> Double { return date.timeIntervalSince1970 * 1000 }
+              static func date(_ ms: Double) -> Date { return Date(timeIntervalSince1970: ms / 1000) }
+
+              /// The streak as it stands at `now`. A widget can be looked at after the day its summary was made for has ended:
+              /// then nobody has sent yet today, and a day that was not kept by both has ended the streak. Nothing is guessed beyond that.
+              static func streak(_ known: WidgetSnapshot.Streak, at now: Date) -> WidgetSnapshot.Streak {
+                  let moment = ms(now)
+                  if moment < known.endsAt { return known }
+                  let daysOver = Int((moment - known.endsAt) / day)
+                  var next = known
+                  next.mine = false
+                  next.theirs = false
+                  next.endsAt = known.endsAt + Double(daysOver + 1) * day
+                  next.best = max(known.best, known.count)
+                  if !(known.mine && known.theirs && daysOver == 0) {
+                      next.count = 0
+                      next.nextAt = nil
+                      next.togo = nil
+                  }
+                  return next
+              }
+
+              static func kept(_ streak: WidgetSnapshot.Streak) -> Bool { return streak.mine && streak.theirs }
+
+              /// A running streak that is still open today with little of the day left.
+              static func ending(_ streak: WidgetSnapshot.Streak, at now: Date) -> Bool {
+                  return streak.count > 0 && !kept(streak) && streak.endsAt - ms(now) <= warn
+              }
+
+              /// The name to use for the other person, or none when names are hidden or unknown.
+              static func who(_ partner: String, hide: Bool) -> String? {
+                  let name = partner.trimmingCharacters(in: .whitespacesAndNewlines)
+                  return hide || name.isEmpty ? nil : name
+              }
+
+              /// One line about today, from this person's side.
+              static func line(_ streak: WidgetSnapshot.Streak, who: String?) -> String {
+                  if kept(streak) { return streak.count <= 1 ? "Day one. Send again tomorrow." : "Both sent today" }
+                  if streak.count == 0 {
+                      if streak.mine { return "Waiting for \(who ?? "them") to start it" }
+                      if streak.theirs { return "\(who ?? "They") sent one. Send yours to start." }
+                      return "Both send a photo to start one"
+                  }
+                  if streak.mine { return "Waiting for \(who ?? "them") today" }
+                  if streak.theirs { return "\(who ?? "They") sent one. Your turn." }
+                  return "Both still need to send today"
+              }
+
+              /// The same in two words, for the Lock Screen. Never a name.
+              static func short(_ streak: WidgetSnapshot.Streak) -> String {
+                  if kept(streak) { return "Both sent" }
+                  if streak.mine { return "Waiting" }
+                  if streak.theirs { return "Your turn" }
+                  return streak.count == 0 ? "Start one" : "Send today"
+              }
+
+              static func sentCount(_ streak: WidgetSnapshot.Streak) -> Int { return (streak.mine ? 1 : 0) + (streak.theirs ? 1 : 0) }
+
+              static func days(_ count: Int) -> String { return count == 1 ? "1 day" : "\(count) days" }
+
+              static func milestone(_ streak: WidgetSnapshot.Streak) -> String? {
+                  guard streak.count > 0, let at = streak.nextAt, let togo = streak.togo, togo > 0 else { return nil }
+                  return "\(days(togo)) to \(at)"
+              }
+
+              static func progress(_ streak: WidgetSnapshot.Streak) -> Double {
+                  guard streak.count > 0, let at = streak.nextAt, at > 0 else { return 0 }
+                  return min(1, max(0, Double(streak.count) / Double(at)))
+              }
+
+              /// Where a tap on the streak leads: the camera while this person's photo is missing, else the chat.
+              static func streakPlace(_ streak: WidgetSnapshot.Streak) -> String { return streak.mine ? "chat" : "camera" }
+
+              static func link(_ place: String) -> URL {
+                  return URL(string: "yasnd://open/" + (places.contains(place) ? place : "chat"))!
+              }
+
+              /// The place a tapped widget asked for, or none for any other address.
+              static func place(of url: URL) -> String? {
+                  guard url.scheme == "yasnd", url.host == "open" else { return nil }
+                  let asked = url.lastPathComponent
+                  return places.contains(asked) ? asked : nil
+              }
+
+              /// A plan is shown until an hour after it began.
+              static func plan(_ snapshot: WidgetSnapshot, at now: Date) -> WidgetSnapshot.Plan? {
+                  guard let plan = snapshot.plan, plan.at >= ms(now) - 3_600_000 else { return nil }
+                  return plan
+              }
+
+              /// The moments after `now`, within a day, at which what a widget shows changes without new data.
+              static func moments(_ snapshot: WidgetSnapshot, from now: Date) -> [Date] {
+                  let start = ms(now), end = start + day
+                  var found: [Double] = [snapshot.streak.endsAt - warn, snapshot.streak.endsAt]
+                  if let plan = snapshot.plan { found.append(plan.at + 3_600_000) }
+                  return Array(Set(found.filter { $0 > start && $0 <= end })).sorted().map(date)
+              }
+
+              /// What the widget gallery shows before anything is known: made-up numbers, no names.
+              static func sample(_ now: Date) -> WidgetSnapshot {
+                  let moment = ms(now)
+                  return WidgetSnapshot(v: 1, at: moment, partner: "",
+                      streak: WidgetSnapshot.Streak(count: 12, best: 12, mine: true, theirs: false, endsAt: moment + 6 * 3_600_000, nextAt: 14, togo: 2, recoverable: 0),
+                      plan: WidgetSnapshot.Plan(title: "Dinner out", at: moment + 2 * day, place: nil),
+                      together: 365, night: nil, unread: 0)
+              }
+          }
+          SWIFT
+          cat > $WDIR/WidgetViews.swift <<'SWIFT'
+          import WidgetKit
+          import SwiftUI
+          import AppIntents
+
+          /// Where a widget finds its key and its summary.
+          enum WidgetLink {
+              static let group = "__APP_GROUP__"
+              static let base = "__APP_URL__"
+          }
+
+          enum WidgetState: Sendable {
+              case ready, setup, refused, unreachable
+          }
+
+          struct WidgetLoad: Sendable {
+              var state: WidgetState
+              var snapshot: WidgetSnapshot?
+          }
+
+          /// Asks the site for the summary. The key comes from the app (shared storage) or, failing that, from the code typed
+          /// into Edit Widget. The last good answer is kept inside the widget for when there is no connection.
+          enum WidgetStore {
+              private static let last = "widgetLast"
+
+              static func key(code: String?) -> String? {
+                  if let kept = UserDefaults(suiteName: WidgetLink.group)?.string(forKey: "widgetKey"), !kept.isEmpty { return kept }
+                  let typed = (code ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                  return typed.isEmpty ? nil : typed
+              }
+
+              static func cached() -> WidgetSnapshot? {
+                  guard let data = UserDefaults.standard.data(forKey: last) else { return nil }
+                  return WidgetSnapshot.read(data)
+              }
+
+              static func load(code: String?) async -> WidgetLoad {
+                  guard let key = key(code: code) else {
+                      UserDefaults.standard.removeObject(forKey: last)
+                      return WidgetLoad(state: .setup, snapshot: nil)
+                  }
+                  guard let url = URL(string: WidgetLink.base + "/api/public/widget") else { return WidgetLoad(state: .unreachable, snapshot: nil) }
+                  var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+                  request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
+                  request.setValue("application/json", forHTTPHeaderField: "Accept")
+                  do {
+                      let (data, response) = try await URLSession.shared.data(for: request)
+                      let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                      if status == 200, let snapshot = WidgetSnapshot.read(data) {
+                          UserDefaults.standard.set(data, forKey: last)
+                          return WidgetLoad(state: .ready, snapshot: snapshot)
+                      }
+                      // A refused key or a switched-off app: nothing older is left on the widget either.
+                      UserDefaults.standard.removeObject(forKey: last)
+                      return WidgetLoad(state: status == 401 ? .setup : .refused, snapshot: nil)
+                  } catch {
+                      if let kept = cached() { return WidgetLoad(state: .ready, snapshot: kept) }
+                      return WidgetLoad(state: .unreachable, snapshot: nil)
+                  }
+              }
+          }
+
+          /// What Edit Widget offers.
+          struct YasndWidgetIntent: WidgetConfigurationIntent {
+              static var title: LocalizedStringResource { "Yasnd" }
+              static var description: IntentDescription { "Your streak and plans. Never messages or photos." }
+
+              @Parameter(title: "Hide names", default: false)
+              var hideNames: Bool
+
+              @Parameter(title: "Widget code")
+              var code: String?
+          }
+
+          struct YasndEntry: TimelineEntry, Sendable {
+              let date: Date
+              let load: WidgetLoad
+              let hide: Bool
+          }
+
+          struct YasndProvider: AppIntentTimelineProvider {
+              func placeholder(in context: Context) -> YasndEntry {
+                  let now = Date()
+                  return YasndEntry(date: now, load: WidgetLoad(state: .ready, snapshot: WidgetRules.sample(now)), hide: true)
+              }
+
+              func snapshot(for configuration: YasndWidgetIntent, in context: Context) async -> YasndEntry {
+                  if context.isPreview { return placeholder(in: context) }
+                  let load = await WidgetStore.load(code: configuration.code)
+                  return YasndEntry(date: Date(), load: load, hide: configuration.hideNames)
+              }
+
+              func timeline(for configuration: YasndWidgetIntent, in context: Context) async -> Timeline<YasndEntry> {
+                  let now = Date()
+                  let load = await WidgetStore.load(code: configuration.code)
+                  var moments: [Date] = [now]
+                  if let snapshot = load.snapshot { moments.append(contentsOf: WidgetRules.moments(snapshot, from: now)) }
+                  let entries = moments.map { YasndEntry(date: $0, load: load, hide: configuration.hideNames) }
+                  return Timeline(entries: entries, policy: .after(now.addingTimeInterval(load.state == .ready ? 900 : 1800)))
+              }
+          }
+
+          // MARK: colours and small pieces
+
+          enum Ink {
+              static let top = Color(red: 0.07, green: 0.04, blue: 0.12)
+              static let bottom = Color(red: 0.13, green: 0.07, blue: 0.24)
+              static let flame = Color(red: 1.0, green: 0.58, blue: 0.16)
+              static let pink = Color(red: 1.0, green: 0.18, blue: 0.47)
+              static let dim = Color.white.opacity(0.62)
+              static let faint = Color.white.opacity(0.14)
+          }
+
+          struct Backdrop: View {
+              var body: some View {
+                  LinearGradient(colors: [Ink.top, Ink.bottom], startPoint: .topLeading, endPoint: .bottomTrailing)
+              }
+          }
+
+          /// Two dots: this person's send and the other one's.
+          struct SentDots: View {
+              let streak: WidgetSnapshot.Streak
+              var body: some View {
+                  HStack(spacing: 5) {
+                      Circle().fill(streak.mine ? Ink.flame : Ink.faint).frame(width: 9, height: 9)
+                      Circle().fill(streak.theirs ? Ink.flame : Ink.faint).frame(width: 9, height: 9)
+                  }
+                  .accessibilityElement()
+                  .accessibilityLabel("\(WidgetRules.sentCount(streak)) of 2 sent today")
+              }
+          }
+
+          /// Shown instead of numbers while a widget has nothing it may show.
+          struct Notice: View {
+              let state: WidgetState
+              @Environment(\.widgetFamily) private var family
+
+              private var title: String {
+                  switch state {
+                  case .setup: return "Turn on widgets"
+                  case .refused: return "Not available"
+                  default: return "No connection"
+                  }
+              }
+              private var detail: String {
+                  switch state {
+                  case .setup: return "Open Yasnd, then Settings, and turn on Home Screen widgets."
+                  case .refused: return "Yasnd is not answering right now."
+                  default: return "This fills in when your iPhone is back online."
+                  }
+              }
+
+              var body: some View {
+                  switch family {
+                  case .accessoryInline:
+                      Label(title, systemImage: "flame")
+                  case .accessoryCircular:
+                      ZStack { AccessoryWidgetBackground(); Image(systemName: "flame").font(.title3) }
+                  case .accessoryRectangular:
+                      VStack(alignment: .leading, spacing: 1) {
+                          Label("Yasnd", systemImage: "flame").font(.headline)
+                          Text(title).font(.caption)
+                      }
+                      .frame(maxWidth: .infinity, alignment: .leading)
+                  default:
+                      VStack(alignment: .leading, spacing: 4) {
+                          Image(systemName: "flame").font(.system(size: 22, weight: .semibold)).foregroundStyle(Ink.dim)
+                          Spacer(minLength: 0)
+                          Text(title).font(.headline).foregroundStyle(.white)
+                          Text(detail).font(.caption2).foregroundStyle(Ink.dim).lineLimit(3)
+                      }
+                      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                  }
+              }
+          }
+
+          /// Decides between the numbers and a notice, and works the streak out for the moment being shown.
+          struct Gate<Content: View>: View {
+              let entry: YasndEntry
+              let place: String?
+              @ViewBuilder let content: (WidgetSnapshot, WidgetSnapshot.Streak, String?) -> Content
+
+              var body: some View {
+                  Group {
+                      if let snapshot = entry.load.snapshot {
+                          let streak = WidgetRules.streak(snapshot.streak, at: entry.date)
+                          content(snapshot, streak, WidgetRules.who(snapshot.partner, hide: entry.hide))
+                              .widgetURL(WidgetRules.link(place ?? WidgetRules.streakPlace(streak)))
+                      } else {
+                          Notice(state: entry.load.state).widgetURL(WidgetRules.link("chat"))
+                      }
+                  }
+                  .containerBackground(for: .widget) { Backdrop() }
+              }
+          }
+
+          // MARK: the streak
+
+          struct StreakBlock: View {
+              let streak: WidgetSnapshot.Streak
+              let who: String?
+              let now: Date
+
+              var body: some View {
+                  VStack(alignment: .leading, spacing: 1) {
+                      HStack(alignment: .center) {
+                          Image(systemName: streak.count > 0 ? "flame.fill" : "flame")
+                              .font(.system(size: 22, weight: .semibold))
+                              .foregroundStyle(streak.count > 0 ? Ink.flame : Ink.dim)
+                              .widgetAccentable()
+                          Spacer(minLength: 0)
+                          SentDots(streak: streak)
+                      }
+                      Spacer(minLength: 0)
+                      Text("\(streak.count)")
+                          .font(.system(size: 46, weight: .bold, design: .rounded))
+                          .foregroundStyle(.white)
+                          .minimumScaleFactor(0.6)
+                          .lineLimit(1)
+                      Text("day streak")
+                          .font(.caption.weight(.semibold))
+                          .foregroundStyle(.white)
+                      if WidgetRules.ending(streak, at: now) {
+                          Text("Ends in \(WidgetRules.date(streak.endsAt), style: .relative)")
+                              .font(.caption2.weight(.semibold))
+                              .foregroundStyle(Ink.flame)
+                              .lineLimit(1)
+                      } else {
+                          Text(WidgetRules.line(streak, who: who))
+                              .font(.caption2)
+                              .foregroundStyle(Ink.dim)
+                              .lineLimit(2)
+                              .minimumScaleFactor(0.85)
+                      }
+                  }
+                  .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+              }
+          }
+
+          // MARK: the next plan
+
+          struct PlanBlock: View {
+              let plan: WidgetSnapshot.Plan?
+              let now: Date
+
+              var body: some View {
+                  VStack(alignment: .leading, spacing: 2) {
+                      Label("Next plan", systemImage: "calendar")
+                          .font(.caption2.weight(.semibold))
+                          .foregroundStyle(Ink.pink)
+                      Spacer(minLength: 0)
+                      if let plan = plan {
+                          let when = WidgetRules.date(plan.at)
+                          Text(plan.title).font(.headline).foregroundStyle(.white).lineLimit(2)
+                          Text(when, format: .dateTime.weekday(.abbreviated).day().month(.abbreviated).hour().minute())
+                              .font(.caption).foregroundStyle(Ink.dim).lineLimit(1)
+                          if when > now {
+                              Text("In \(when, style: .relative)").font(.caption2.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+                          } else {
+                              Text("Now").font(.caption2.weight(.semibold)).foregroundStyle(.white)
+                          }
+                          if let place = plan.place, !place.isEmpty {
+                              Label(place, systemImage: "mappin.and.ellipse").font(.caption2).foregroundStyle(Ink.dim).lineLimit(1)
+                          }
+                      } else {
+                          Text("Nothing planned").font(.headline).foregroundStyle(.white)
+                          Text("Tap to add a plan").font(.caption2).foregroundStyle(Ink.dim)
+                      }
+                  }
+                  .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+              }
+          }
+
+          struct StreakPlanView: View {
+              let snapshot: WidgetSnapshot
+              let streak: WidgetSnapshot.Streak
+              let who: String?
+              let now: Date
+
+              var body: some View {
+                  HStack(spacing: 14) {
+                      Link(destination: WidgetRules.link(WidgetRules.streakPlace(streak))) { StreakBlock(streak: streak, who: who, now: now) }
+                      Rectangle().fill(Ink.faint).frame(width: 1)
+                      Link(destination: WidgetRules.link("plans")) { PlanBlock(plan: WidgetRules.plan(snapshot, at: now), now: now) }
+                  }
+              }
+          }
+
+          // MARK: Today
+
+          struct TodayRow<Detail: View>: View {
+              let icon: String
+              let tint: Color
+              let title: String
+              @ViewBuilder let detail: () -> Detail
+
+              var body: some View {
+                  HStack(spacing: 10) {
+                      Image(systemName: icon)
+                          .font(.system(size: 15, weight: .semibold))
+                          .foregroundStyle(tint)
+                          .frame(width: 30, height: 30)
+                          .background(Circle().fill(Ink.faint))
+                      VStack(alignment: .leading, spacing: 1) {
+                          Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+                          detail().font(.caption2).foregroundStyle(Ink.dim).lineLimit(1)
+                      }
+                      Spacer(minLength: 0)
+                  }
+                  .frame(maxWidth: .infinity, alignment: .leading)
+              }
+          }
+
+          struct TodayView: View {
+              let snapshot: WidgetSnapshot
+              let streak: WidgetSnapshot.Streak
+              let who: String?
+              let now: Date
+
+              private func ready(_ night: WidgetSnapshot.Night) -> String {
+                  if night.mine && night.theirs { return "Both ready" }
+                  if night.mine { return "You're ready. Waiting for \(who ?? "them")." }
+                  if night.theirs { return "\(who ?? "They") \(who == nil ? "are" : "is") ready. Tap when you are." }
+                  return "Tap when you're ready"
+              }
+
+              var body: some View {
+                  VStack(alignment: .leading, spacing: 10) {
+                      HStack(alignment: .firstTextBaseline) {
+                          Text("Today").font(.title3.weight(.bold)).foregroundStyle(.white)
+                          Spacer(minLength: 0)
+                          if let together = snapshot.together {
+                              Text("Day \(together) together").font(.caption.weight(.semibold)).foregroundStyle(Ink.pink)
+                          }
+                      }
+                      Link(destination: WidgetRules.link(WidgetRules.streakPlace(streak))) {
+                          VStack(alignment: .leading, spacing: 6) {
+                              HStack(alignment: .center, spacing: 10) {
+                                  Image(systemName: streak.count > 0 ? "flame.fill" : "flame")
+                                      .font(.system(size: 26, weight: .semibold))
+                                      .foregroundStyle(streak.count > 0 ? Ink.flame : Ink.dim)
+                                      .widgetAccentable()
+                                  Text("\(streak.count)").font(.system(size: 38, weight: .bold, design: .rounded)).foregroundStyle(.white)
+                                  VStack(alignment: .leading, spacing: 1) {
+                                      Text("day streak").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                                      if WidgetRules.ending(streak, at: now) {
+                                          Text("Ends in \(WidgetRules.date(streak.endsAt), style: .relative)").font(.caption2.weight(.semibold)).foregroundStyle(Ink.flame).lineLimit(1)
+                                      } else {
+                                          Text(WidgetRules.line(streak, who: who)).font(.caption2).foregroundStyle(Ink.dim).lineLimit(1)
+                                      }
+                                  }
+                                  Spacer(minLength: 0)
+                                  SentDots(streak: streak)
+                              }
+                              if let milestone = WidgetRules.milestone(streak) {
+                                  HStack(spacing: 8) {
+                                      ProgressView(value: WidgetRules.progress(streak)).tint(Ink.flame)
+                                      Text(milestone).font(.caption2.weight(.semibold)).foregroundStyle(Ink.dim).fixedSize()
+                                  }
+                              }
+                          }
+                          .padding(12)
+                          .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Ink.faint))
+                      }
+                      Link(destination: WidgetRules.link("plans")) {
+                          if let plan = WidgetRules.plan(snapshot, at: now) {
+                              let when = WidgetRules.date(plan.at)
+                              TodayRow(icon: "calendar", tint: Ink.pink, title: plan.title) {
+                                  if when > now { Text("In \(when, style: .relative)") } else { Text("Now") }
+                              }
+                          } else {
+                              TodayRow(icon: "calendar", tint: Ink.pink, title: "Nothing planned") { Text("Tap to add a plan") }
+                          }
+                      }
+                      if let night = snapshot.night {
+                          Link(destination: WidgetRules.link("movies")) {
+                              TodayRow(icon: "popcorn.fill", tint: Ink.flame, title: "Watch night: \(night.title)") { Text(ready(night)) }
+                          }
+                      }
+                      Link(destination: WidgetRules.link("chat")) {
+                          TodayRow(icon: "bubble.left.and.bubble.right.fill", tint: .white, title: snapshot.unread > 0 ? "\(snapshot.unread) unread" : "All caught up") {
+                              Text(snapshot.unread > 0 ? "Tap to open the chat" : "No new messages")
+                          }
+                      }
+                      Spacer(minLength: 0)
+                  }
+              }
+          }
+
+          // MARK: Lock Screen
+
+          struct LockStreakView: View {
+              let snapshot: WidgetSnapshot
+              let streak: WidgetSnapshot.Streak
+              let now: Date
+              @Environment(\.widgetFamily) private var family
+
+              var body: some View {
+                  switch family {
+                  case .accessoryInline:
+                      Label("\(streak.count) · \(WidgetRules.short(streak))", systemImage: streak.count > 0 ? "flame.fill" : "flame")
+                  case .accessoryCircular:
+                      Gauge(value: Double(WidgetRules.sentCount(streak)), in: 0...2) {
+                          Image(systemName: "flame.fill")
+                      } currentValueLabel: {
+                          Text("\(streak.count)").font(.system(.title3, design: .rounded).weight(.bold))
+                      }
+                      .gaugeStyle(.accessoryCircularCapacity)
+                      .accessibilityLabel("\(streak.count) day streak, \(WidgetRules.short(streak))")
+                  default:
+                      VStack(alignment: .leading, spacing: 1) {
+                          Label("\(streak.count) day streak", systemImage: streak.count > 0 ? "flame.fill" : "flame")
+                              .font(.headline)
+                              .widgetAccentable()
+                          Text(WidgetRules.short(streak)).font(.caption)
+                          if WidgetRules.ending(streak, at: now) {
+                              Text("Ends in \(WidgetRules.date(streak.endsAt), style: .relative)").font(.caption2).lineLimit(1)
+                          } else if let plan = WidgetRules.plan(snapshot, at: now) {
+                              Text(plan.title).font(.caption2).lineLimit(1)
+                          }
+                      }
+                      .frame(maxWidth: .infinity, alignment: .leading)
+                  }
+              }
+          }
+
+          // MARK: the four widgets
+
+          struct StreakWidget: Widget {
+              var body: some WidgetConfiguration {
+                  AppIntentConfiguration(kind: "YasndStreak", intent: YasndWidgetIntent.self, provider: YasndProvider()) { entry in
+                      Gate(entry: entry, place: nil) { _, streak, who in StreakBlock(streak: streak, who: who, now: entry.date) }
+                  }
+                  .configurationDisplayName("Streak")
+                  .description("Your streak and who has sent today.")
+                  .supportedFamilies([.systemSmall])
+              }
+          }
+
+          struct StreakPlanWidget: Widget {
+              var body: some WidgetConfiguration {
+                  AppIntentConfiguration(kind: "YasndStreakPlan", intent: YasndWidgetIntent.self, provider: YasndProvider()) { entry in
+                      Gate(entry: entry, place: nil) { snapshot, streak, who in StreakPlanView(snapshot: snapshot, streak: streak, who: who, now: entry.date) }
+                  }
+                  .configurationDisplayName("Streak and next plan")
+                  .description("Your streak beside the next thing you have planned.")
+                  .supportedFamilies([.systemMedium])
+              }
+          }
+
+          struct TodayWidget: Widget {
+              var body: some WidgetConfiguration {
+                  AppIntentConfiguration(kind: "YasndToday", intent: YasndWidgetIntent.self, provider: YasndProvider()) { entry in
+                      Gate(entry: entry, place: nil) { snapshot, streak, who in TodayView(snapshot: snapshot, streak: streak, who: who, now: entry.date) }
+                  }
+                  .configurationDisplayName("Today")
+                  .description("Streak, next plan, watch night and an unread number. Never messages or photos.")
+                  .supportedFamilies([.systemLarge])
+              }
+          }
+
+          struct LockStreakWidget: Widget {
+              var body: some WidgetConfiguration {
+                  AppIntentConfiguration(kind: "YasndLock", intent: YasndWidgetIntent.self, provider: YasndProvider()) { entry in
+                      Gate(entry: entry, place: nil) { snapshot, streak, _ in LockStreakView(snapshot: snapshot, streak: streak, now: entry.date) }
+                  }
+                  .configurationDisplayName("Streak status")
+                  .description("Your streak and today's status on the Lock Screen. No names.")
+                  .supportedFamilies([.accessoryCircular, .accessoryRectangular, .accessoryInline])
+              }
+          }
+
+          @main
+          struct YasndWidgetBundle: WidgetBundle {
+              var body: some Widget {
+                  StreakWidget()
+                  StreakPlanWidget()
+                  TodayWidget()
+                  LockStreakWidget()
+              }
+          }
+          SWIFT
+          sed -i '' "s|__APP_GROUP__|group.${APP_ID}|; s|__APP_URL__|${APP_URL}|" $WDIR/WidgetViews.swift
+          cat > $WDIR/Info.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key><string>en</string>
+            <key>CFBundleDisplayName</key><string>Yasnd</string>
+            <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+            <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
+            <key>CFBundlePackageType</key><string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
+            <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
+            <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
+            <key>NSExtension</key>
+            <dict>
+              <key>NSExtensionPointIdentifier</key><string>com.apple.widgetkit-extension</string>
+            </dict>
+          </dict>
+          </plist>
+          PLIST
+          cat > /tmp/addwidgets.rb <<'RUBY'
+          require 'xcodeproj'
+          project = Xcodeproj::Project.open('ios/App/App.xcodeproj')
+          app = project.targets.find { |t| t.name == 'App' } or abort('no App target')
+          abort('widgets already added') if project.targets.any? { |t| t.name == 'YasndWidgets' }
+          widgets = project.new_target(:app_extension, 'YasndWidgets', :ios, '17.0', nil, :swift)
+          group = project.main_group.new_group('YasndWidgets', 'YasndWidgets')
+          widgets.add_file_references(%w[WidgetCore.swift WidgetViews.swift].map { |name| group.new_reference(name) })
+          group.new_reference('Info.plist')
+          from = app.build_configurations.first.build_settings
+          widgets.build_configurations.each do |config|
+            s = config.build_settings
+            s.delete_if { |key, _| key.start_with?('CODE_SIGN_IDENTITY') }
+            s['PRODUCT_BUNDLE_IDENTIFIER'] = "#{ENV.fetch('APP_ID')}.widgets"
+            s['PRODUCT_NAME'] = '$(TARGET_NAME)'
+            s['INFOPLIST_FILE'] = 'YasndWidgets/Info.plist'
+            s['GENERATE_INFOPLIST_FILE'] = 'NO'
+            s['IPHONEOS_DEPLOYMENT_TARGET'] = '17.0'
+            s['SWIFT_VERSION'] = '5.0'
+            s['TARGETED_DEVICE_FAMILY'] = from['TARGETED_DEVICE_FAMILY'] || '1,2'
+            s['MARKETING_VERSION'] = from['MARKETING_VERSION'] || '1.0'
+            s['CURRENT_PROJECT_VERSION'] = from['CURRENT_PROJECT_VERSION'] || '1'
+            s['SKIP_INSTALL'] = 'YES'
+            s['APPLICATION_EXTENSION_API_ONLY'] = 'YES'
+            s['LD_RUNPATH_SEARCH_PATHS'] = ['$(inherited)', '@executable_path/Frameworks', '@executable_path/../../Frameworks']
+          end
+          app.add_dependency(widgets)
+          embed = app.new_copy_files_build_phase('Embed Foundation Extensions')
+          embed.symbol_dst_subfolder_spec = :plug_ins
+          embed.add_file_reference(widgets.product_reference).settings = { 'ATTRIBUTES' => ['RemoveHeadersOnCopy'] }
+          # Straight after the app's own files, ahead of any script step, so the build has no circular order
+          resources = app.build_phases.index(app.resources_build_phase)
+          app.build_phases.move(embed, resources + 1) if resources
+          project.save
+          RUBY
+          if ! ruby /tmp/addwidgets.rb; then cp /tmp/project.pbxproj.prewidgets ios/App/App.xcodeproj/project.pbxproj; fail "project file"; fi
+          # A tap on a widget opens the app at one of its places through this address
+          P=ios/App/App/Info.plist
+          /usr/libexec/PlistBuddy -c "Delete :CFBundleURLTypes" "$P" 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" "$P"
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0 dict" "$P"
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLName string ${APP_ID}" "$P"
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" "$P"
+          /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string yasnd" "$P"
+
       - name: Build (unsigned)
         working-directory: app/ios/App
         run: |
@@ -2453,11 +3274,28 @@ jobs:
           if [ "$REQUIRE_LIVE_CAMERA" = "true" ]; then
             test "$APP_MORE" = "1" && grep -q 'struct SelfieLightState' App/AppMore.swift || { echo "::error::Selfie light is missing from the generated app."; exit 1; }
           fi
+          if [ "$REQUIRE_WIDGETS" = "true" ]; then
+            test "$APP_WIDGETS" = "1" && grep -q 'YasndWidgets' App.xcodeproj/project.pbxproj && grep -q 'class AppWidgetsPlugin' App/AppWidgets.swift || { echo "::error::The widgets are missing from the generated app."; exit 1; }
+          fi
           BUILT=0; make && BUILT=1
+          if [ "$BUILT" != "1" ] && [ "$REQUIRE_WIDGETS" = "true" ]; then
+            echo "::error::The app with its widgets did not compile. No IPA without widgets will be uploaded."
+            grep -n "error:" /tmp/build.log | head -n 60 || true
+            tail -n 40 /tmp/build.log
+            exit 1
+          fi
           if [ "$BUILT" != "1" ] && [ "$REQUIRE_LIVE_CAMERA" = "true" ]; then
             echo "::error::The selfie-light app did not compile. No fallback IPA will be uploaded."
             tail -n 80 /tmp/build.log
             exit 1
+          fi
+          if [ "$BUILT" != "1" ] && [ "$APP_WIDGETS" = "1" ]; then
+            # The widgets are left out first, on their own: everything older stays as it was
+            echo "::warning::The Home Screen widgets did not build; this IPA is made without them. The lines below say why."
+            grep -n "error:" /tmp/build.log | head -n 40 || true
+            cp /tmp/project.pbxproj.prewidgets App.xcodeproj/project.pbxproj
+            printf 'import Capacitor\nenum AppWidgets { static func register(_ bridge: CAPBridgeProtocol?) {} }\n' > App/AppWidgets.swift
+            make && BUILT=1
           fi
           MORE_STUB='import Capacitor\nenum AppMore { static func register(_ bridge: CAPBridgeProtocol?) {} }\n'
           if [ "$BUILT" != "1" ] && [ "$APP_MORE" = "1" ]; then
@@ -2471,7 +3309,7 @@ jobs:
             # The smaller abilities are left out first, on their own: the glass and everything older stay as they were
             echo "::warning::The new iPhone abilities (Camera Roll, photo picker, camera, icon number, search) did not build; this IPA is made without them. The lines below say why."
             grep -n "error:" /tmp/build.log | head -n 30 || true
-            printf 'import UIKit\nimport Capacitor\nenum AppInbox { static func spotlight(_ activity: NSUserActivity) -> Bool { return false } }\nenum AppExtras { static func register(_ bridge: CAPBridgeProtocol?) {} }\n' > App/AppExtras.swift
+            printf 'import UIKit\nimport Capacitor\nenum AppInbox { static func open(_ target: String) {}; static func spotlight(_ activity: NSUserActivity) -> Bool { return false } }\nenum AppExtras { static func register(_ bridge: CAPBridgeProtocol?) {} }\n' > App/AppExtras.swift
             make && BUILT=1
           fi
           if [ "$BUILT" != "1" ]; then
@@ -2486,7 +3324,7 @@ jobs:
                 cp /tmp/project.pbxproj.bak App.xcodeproj/project.pbxproj
                 cp /tmp/Main.storyboard.bak App/Base.lproj/Main.storyboard
                 cp /tmp/AppDelegate.swift.bak App/AppDelegate.swift
-                rm -f App/GlassTabs.swift App/GlassPieces.swift App/AppExtras.swift App/AppMore.swift
+                rm -f App/GlassTabs.swift App/GlassPieces.swift App/AppExtras.swift App/AppMore.swift App/AppWidgets.swift
                 make || { tail -n 60 /tmp/build.log; exit 1; }
               fi
             else
@@ -2499,6 +3337,10 @@ jobs:
         run: |
           APP=$(find app/ios/App/build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
           test -n "$APP"
+          if [ "$REQUIRE_WIDGETS" = "true" ]; then
+            test -d "$APP/PlugIns/YasndWidgets.appex" || { echo "::error::The built app does not carry its widgets."; exit 1; }
+            /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/PlugIns/YasndWidgets.appex/Info.plist"
+          fi
           mkdir -p out/Payload
           cp -R "$APP" out/Payload/
           cd out && zip -qry yasnd.ipa Payload && ls -lh yasnd.ipa
