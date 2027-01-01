@@ -3634,34 +3634,58 @@ jobs:
                       .gaugeStyle(.accessoryCircularCapacity)
                       .accessibilityLabel("\(streak.count) day streak, \(WidgetRules.short(streak))")
                   default:
-                      LockProgressView(snapshot: snapshot, streak: streak, now: now)
+                      VStack(alignment: .leading, spacing: 1) {
+                          Label("\(streak.count) day streak", systemImage: streak.count > 0 ? "flame.fill" : "flame")
+                              .font(.headline)
+                              .widgetAccentable()
+                          Text(WidgetRules.short(streak)).font(.caption)
+                          if let warning = WidgetRules.lockWarning(streak, at: now) {
+                              Text(warning).font(.caption2).lineLimit(1)
+                          } else if let plan = WidgetRules.plan(snapshot, at: now) {
+                              Text(plan.title).font(.caption2).lineLimit(1)
+                          }
+                      }
+                      .frame(maxWidth: .infinity, alignment: .leading)
                   }
               }
           }
 
-          /// Daily progress only: no song titles, names or photos on the Lock Screen.
-          struct LockProgressView: View {
+          struct LockListeningView: View {
               let snapshot: WidgetSnapshot
               let streak: WidgetSnapshot.Streak
               let now: Date
+              var source: WidgetRules.MusicSource = .both
               @Environment(\.widgetFamily) private var family
 
+              private var picks: [WidgetRules.MusicPick] {
+                  WidgetRules.music(snapshot.playing, source: source).filter { WidgetRules.live($0.song, at: now) }
+              }
+              private func line(_ song: WidgetSnapshot.Song) -> String {
+                  song.artist.isEmpty ? WidgetRules.musicTitle(song) : "\(WidgetRules.musicTitle(song)) · \(song.artist)"
+              }
+
               var body: some View {
-                  if family == .accessoryInline {
-                      Label("\(streak.count) · \(WidgetRules.sentCount(streak))/2 today", systemImage: "flame.fill")
-                  } else {
-                      VStack(alignment: .leading, spacing: 2) {
+                  switch family {
+                  case .accessoryInline:
+                      if let pick = picks.first {
+                          Text(line(pick.song))
+                      } else {
+                          Label("\(streak.count) · \(WidgetRules.short(streak))", systemImage: streak.count > 0 ? "flame.fill" : "flame")
+                      }
+                  default:
+                      VStack(alignment: .leading, spacing: 1) {
                           HStack(spacing: 6) {
-                              Label("\(streak.count)", systemImage: streak.count > 0 ? "flame.fill" : "flame")
-                                  .font(.system(.title2, design: .rounded).weight(.bold))
-                                  .widgetAccentable()
-                              Text("day streak").font(.caption)
+                              Link(destination: WidgetRules.link("chat")) {
+                                  Label("\(streak.count)", systemImage: streak.count > 0 ? "flame.fill" : "flame")
+                                      .font(.caption.weight(.semibold)).widgetAccentable()
+                              }
                           }
-                          Text(WidgetRules.todayMarks(streak, owner: snapshot.owner))
-                              .font(.caption.weight(.semibold)).lineLimit(1)
-                              .accessibilityLabel("\(WidgetRules.sentCount(streak)) of 2 sent today, \(WidgetRules.short(streak))")
-                          Text(WidgetRules.lockWarning(streak, at: now) ?? WidgetRules.short(streak))
-                              .font(.caption2).lineLimit(1)
+                          ForEach(picks) { pick in
+                              Link(destination: WidgetRules.link("music")) {
+                                  Text(line(pick.song)).font(.caption).lineLimit(1)
+                              }
+                          }
+                          if picks.isEmpty { Text("No music right now").font(.caption).lineLimit(1) }
                       }
                       .frame(maxWidth: .infinity, alignment: .leading)
                   }
@@ -3739,10 +3763,10 @@ jobs:
           struct LockListeningWidget: Widget {
               var body: some WidgetConfiguration {
                   StaticConfiguration(kind: "YasndLockListening", provider: YasndProvider()) { entry in
-                      Gate(entry: entry, place: "chat") { shown in LockProgressView(snapshot: shown.snapshot, streak: shown.streak, now: entry.date) }
+                      Gate(entry: entry, place: "music") { shown in LockListeningView(snapshot: shown.snapshot, streak: shown.streak, now: entry.date) }
                   }
-                  .configurationDisplayName("Streak and today")
-                  .description("Your streak, daily bear and black-cat ticks, and a time-left warning. Tap to open Chat.")
+                  .configurationDisplayName("Both music and streak")
+                  .description("Your streak and the song each of you is playing, on the Lock Screen. No names or music icon.")
                   .supportedFamilies([.accessoryRectangular, .accessoryInline])
               }
           }
@@ -3755,8 +3779,8 @@ jobs:
                       }
                   }
                   .configurationDisplayName("Your music")
-                  .description("Only your music, with a compact Home Screen cover.")
-                  .supportedFamilies([.systemMedium])
+                  .description("Only your music. Compact Home Screen cover and name-free Lock Screen music.")
+                  .supportedFamilies([.systemMedium, .accessoryRectangular, .accessoryInline])
               }
           }
 
@@ -3768,16 +3792,21 @@ jobs:
                       }
                   }
                   .configurationDisplayName("Their music")
-                  .description("Only your partner’s music, with a Home Screen cover.")
-                  .supportedFamilies([.systemMedium])
+                  .description("Only your partner’s music. Home Screen covers and name-free Lock Screen music.")
+                  .supportedFamilies([.systemMedium, .accessoryRectangular, .accessoryInline])
               }
           }
 
           struct SelectedMusicView: View {
               let shown: Shown
               let source: WidgetRules.MusicSource
+              @Environment(\.widgetFamily) private var family
               var body: some View {
-                  MusicView(shown: shown, source: source)
+                  switch family {
+                  case .accessoryRectangular, .accessoryInline:
+                      LockListeningView(snapshot: shown.snapshot, streak: shown.streak, now: shown.now, source: source)
+                  default: MusicView(shown: shown, source: source)
+                  }
               }
           }
 
