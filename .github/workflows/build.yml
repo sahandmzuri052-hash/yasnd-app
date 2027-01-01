@@ -2540,9 +2540,8 @@ jobs:
       - name: Home Screen widgets
         working-directory: app
         run: |
-          # Four widgets in a part of their own beside the app: a small streak, a medium streak and next plan, a large
-          # Today, and a Lock Screen streak. They ask the site for a small summary with a key of their own and are never
-          # told a message or a picture.
+          # Home Screen and Lock Screen widgets in a part of their own beside the app. They ask the site for a small
+          # summary with a key of their own and are never told a message or a picture.
           fail() {
             if [ "$REQUIRE_WIDGETS" = "true" ]; then echo "::error::The widgets could not be added ($1)."; exit 1; fi
             echo "::warning::The widgets could not be added ($1); building without them"
@@ -2654,6 +2653,27 @@ jobs:
                   return streak.count > 0 && !kept(streak) && streak.endsAt - ms(now) <= warn
               }
 
+              /// A short amount of time left, for a warning that must fit on one line.
+              static func timeLeft(_ left: Double) -> String {
+                  let minutes = max(1, Int(ceil(left / 60_000)))
+                  if minutes < 60 { return "\(minutes)m left" }
+                  return "\(Int(ceil(Double(minutes) / 60)))h left"
+              }
+
+              /// Who still has to send, with the time left. On the Lock Screen `who` is nil, so no name is used.
+              static func warning(_ streak: WidgetSnapshot.Streak, who: String?, at now: Date) -> String? {
+                  guard ending(streak, at: now) else { return nil }
+                  let left = timeLeft(streak.endsAt - ms(now))
+                  if streak.mine { return "\(who.map { "\($0)'s turn" } ?? "Their turn") · \(left)" }
+                  if streak.theirs { return "You need to send · \(left)" }
+                  return "Both need to send · \(left)"
+              }
+
+              /// The Lock Screen warning can never contain a name.
+              static func lockWarning(_ streak: WidgetSnapshot.Streak, at now: Date) -> String? {
+                  return warning(streak, who: nil, at: now)
+              }
+
               /// The name to use for the other person, or none when names are hidden or unknown.
               static func who(_ partner: String, hide: Bool) -> String? {
                   let name = partner.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2732,6 +2752,24 @@ jobs:
               static func note(_ snapshot: WidgetSnapshot, at now: Date, failed: Bool) -> String? {
                   if failed { return "Can't connect" }
                   return ms(now) - snapshot.at > oldAfter ? "Updating" : nil
+              }
+
+              /// How long ago the answer was made, in words short enough for a widget.
+              static func ago(_ snapshot: WidgetSnapshot, at now: Date) -> String {
+                  let seconds = max(0, ms(now) - snapshot.at) / 1000
+                  if seconds < 60 { return "just now" }
+                  let minutes = Int(seconds / 60)
+                  if minutes < 60 { return "\(minutes) min ago" }
+                  let hours = minutes / 60
+                  if hours < 24 { return "\(hours)h ago" }
+                  return "\(hours / 24)d ago"
+              }
+
+              /// The freshness line: normally when it was updated, with a quiet warning when it is old or could not connect.
+              static func updated(_ snapshot: WidgetSnapshot, at now: Date, failed: Bool) -> String {
+                  let age = ago(snapshot, at: now)
+                  if failed { return "Can't connect · \(age)" }
+                  return ms(now) - snapshot.at > oldAfter ? "Updating · \(age)" : "Updated \(age)"
               }
 
               /// The moments after `now`, within a day, at which what a widget shows changes without new data.
@@ -3093,6 +3131,8 @@ jobs:
               let now: Date
               /// What to say about the answer itself ("Can't connect", "Updating"), or nothing while it is recent.
               let note: String?
+              /// Whether the last ask failed and this is the kept answer.
+              let failed: Bool
               let covers: [String: Data]
 
               func cover(_ song: WidgetSnapshot.Song?) -> Data? {
@@ -3113,7 +3153,7 @@ jobs:
                       if let snapshot = entry.load.snapshot {
                           let streak = WidgetRules.streak(snapshot.streak, at: entry.date)
                           content(Shown(snapshot: snapshot, streak: streak, who: WidgetRules.who(snapshot.partner, hide: entry.hide), now: entry.date,
-                                        note: WidgetRules.note(snapshot, at: entry.date, failed: entry.load.failed), covers: entry.load.covers))
+                                        note: WidgetRules.note(snapshot, at: entry.date, failed: entry.load.failed), failed: entry.load.failed, covers: entry.load.covers))
                               .widgetURL(WidgetRules.link(place ?? WidgetRules.streakPlace(streak)))
                       } else {
                           Notice(state: entry.load.state).widgetURL(WidgetRules.link("chat"))
@@ -3130,17 +3170,17 @@ jobs:
 
           // MARK: the streak
 
-          /// One line under the streak: the day running out first, then trouble reaching the site, then today's status.
+          /// One line under the streak: who still has to send first, then the answer's age, then today's status.
           struct StreakStatus: View {
               let shown: Shown
               /// The short form leaves today's status to the ticks beside it and names the next milestone instead.
               let brief: Bool
 
               var body: some View {
-                  if WidgetRules.ending(shown.streak, at: shown.now) {
-                      Text("Ends in \(WidgetRules.date(shown.streak.endsAt), style: .relative)").fontWeight(.semibold)
-                  } else if let note = shown.note {
-                      Text("\(note) · \(WidgetRules.date(shown.snapshot.at), style: .time)")
+                  if let warning = WidgetRules.warning(shown.streak, who: shown.who, at: shown.now) {
+                      Text(warning).fontWeight(.semibold)
+                  } else if shown.note != nil {
+                      Text(WidgetRules.updated(shown.snapshot, at: shown.now, failed: shown.failed))
                   } else if brief {
                       Text(WidgetRules.milestone(shown.streak) ?? WidgetRules.line(shown.streak, who: shown.who))
                   } else {
@@ -3283,31 +3323,84 @@ jobs:
           struct ListeningView: View {
               let shown: Shown
 
+              private var anySong: Bool {
+                  shown.snapshot.playing?.theirs != nil || shown.snapshot.playing?.mine != nil
+              }
+
+              private var heading: some View {
+                  HStack(spacing: 4) {
+                      Label("Listening", systemImage: "music.note").font(.caption2.weight(.semibold)).foregroundStyle(HomeInk.dim).lineLimit(1)
+                      Spacer(minLength: 0)
+                      // A widget is refreshed by iPhone every so often, so it says how old its answer is.
+                      Text(WidgetRules.updated(shown.snapshot, at: shown.now, failed: shown.failed)).font(.caption2).foregroundStyle(HomeInk.dim).lineLimit(1)
+                  }
+              }
+
               var body: some View {
                   HStack(spacing: 12) {
                       Link(destination: WidgetRules.link(WidgetRules.streakPlace(shown.streak))) { StreakBlock(shown: shown, compact: true) }
                           .frame(width: 92)
                       Rectangle().fill(HomeInk.faint).frame(width: 1)
-                      Link(destination: WidgetRules.link("music")) {
-                          VStack(alignment: .leading, spacing: 6) {
-                              HStack(spacing: 4) {
-                                  Label("Listening", systemImage: "music.note").font(.caption2.weight(.semibold)).foregroundStyle(HomeInk.dim).lineLimit(1)
+                      if anySong {
+                          Link(destination: WidgetRules.link("music")) {
+                              VStack(alignment: .leading, spacing: 6) {
+                                  heading
                                   Spacer(minLength: 0)
-                                  // A widget is refreshed by iPhone every so often, so it says how old its answer is.
-                                  Text("\(shown.note ?? "As of") \(WidgetRules.date(shown.snapshot.at), style: .time)").font(.caption2).foregroundStyle(HomeInk.dim).lineLimit(1)
+                                  SongRow(name: shown.who ?? "Them", song: shown.snapshot.playing?.theirs, cover: shown.cover(shown.snapshot.playing?.theirs), now: shown.now, big: true)
+                                  SongRow(name: "You", song: shown.snapshot.playing?.mine, cover: shown.cover(shown.snapshot.playing?.mine), now: shown.now, big: false)
+                                  Spacer(minLength: 0)
                               }
-                              Spacer(minLength: 0)
-                              SongRow(name: shown.who ?? "Them", song: shown.snapshot.playing?.theirs, cover: shown.cover(shown.snapshot.playing?.theirs), now: shown.now, big: true)
-                              SongRow(name: "You", song: shown.snapshot.playing?.mine, cover: shown.cover(shown.snapshot.playing?.mine), now: shown.now, big: false)
-                              Spacer(minLength: 0)
+                              .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                           }
-                          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                      } else if let plan = WidgetRules.plan(shown.snapshot, at: shown.now) {
+                          // No empty song rows: the space becomes useful until someone plays something.
+                          Link(destination: WidgetRules.link("plans")) { PlanBlock(plan: plan, now: shown.now) }
+                      } else {
+                          Link(destination: WidgetRules.link("music")) {
+                              VStack(alignment: .leading, spacing: 4) {
+                                  heading
+                                  Spacer(minLength: 0)
+                                  Text("No music right now").font(.headline).foregroundStyle(.white)
+                                  Text("Tap to open Music").font(.caption2).foregroundStyle(HomeInk.dim)
+                                  Spacer(minLength: 0)
+                              }
+                              .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                          }
                       }
                   }
               }
           }
 
-          // MARK: Today
+          /// The music-only medium widget: both songs get the same large cover and the full width.
+          struct MusicView: View {
+              let shown: Shown
+
+              private var anySong: Bool {
+                  shown.snapshot.playing?.theirs != nil || shown.snapshot.playing?.mine != nil
+              }
+
+              var body: some View {
+                  VStack(alignment: .leading, spacing: 8) {
+                      HStack(spacing: 4) {
+                          Label("Listening now", systemImage: "music.note").font(.caption2.weight(.semibold)).foregroundStyle(HomeInk.dim).lineLimit(1)
+                          Spacer(minLength: 0)
+                          Text(WidgetRules.updated(shown.snapshot, at: shown.now, failed: shown.failed)).font(.caption2).foregroundStyle(HomeInk.dim).lineLimit(1)
+                      }
+                      Spacer(minLength: 0)
+                      if anySong {
+                          SongRow(name: shown.who ?? "Them", song: shown.snapshot.playing?.theirs, cover: shown.cover(shown.snapshot.playing?.theirs), now: shown.now, big: true)
+                          SongRow(name: "You", song: shown.snapshot.playing?.mine, cover: shown.cover(shown.snapshot.playing?.mine), now: shown.now, big: true)
+                      } else {
+                          Text("No music right now").font(.headline).foregroundStyle(.white)
+                          Text("Tap to open Music").font(.caption2).foregroundStyle(HomeInk.dim)
+                      }
+                      Spacer(minLength: 0)
+                  }
+                  .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+              }
+          }
+
+          // MARK: Today          // MARK: Today
 
           struct TodayRow<Detail: View>: View {
               let icon: String
@@ -3350,8 +3443,8 @@ jobs:
                       HStack(alignment: .firstTextBaseline) {
                           Text("Today").font(.title3.weight(.bold)).foregroundStyle(.white)
                           Spacer(minLength: 0)
-                          if let note = shown.note {
-                              Text("\(note) · \(WidgetRules.date(snapshot.at), style: .time)").font(.caption.weight(.semibold)).foregroundStyle(HomeInk.dim).lineLimit(1)
+                          if shown.note != nil {
+                              Text(WidgetRules.updated(snapshot, at: now, failed: shown.failed)).font(.caption.weight(.semibold)).foregroundStyle(HomeInk.dim).lineLimit(1)
                           } else if let together = snapshot.together {
                               Text("Day \(together) together").font(.caption.weight(.semibold)).foregroundStyle(HomeInk.dim)
                           }
@@ -3370,8 +3463,8 @@ jobs:
                                   }
                                   Spacer(minLength: 0)
                               }
-                              if WidgetRules.ending(streak, at: now) {
-                                  Text("Ends in \(WidgetRules.date(streak.endsAt), style: .relative)").font(.caption2.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+                              if let warning = WidgetRules.warning(streak, who: shown.who, at: now) {
+                                  Text(warning).font(.caption2.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
                               } else if let milestone = WidgetRules.milestone(streak) {
                                   HStack(spacing: 8) {
                                       ProgressView(value: WidgetRules.progress(streak)).tint(.white)
@@ -3468,8 +3561,8 @@ jobs:
                               .font(.headline)
                               .widgetAccentable()
                           Text(WidgetRules.short(streak)).font(.caption)
-                          if WidgetRules.ending(streak, at: now) {
-                              Text("Ends in \(WidgetRules.date(streak.endsAt), style: .relative)").font(.caption2).lineLimit(1)
+                          if let warning = WidgetRules.lockWarning(streak, at: now) {
+                              Text(warning).font(.caption2).lineLimit(1)
                           } else if let plan = WidgetRules.plan(snapshot, at: now) {
                               Text(plan.title).font(.caption2).lineLimit(1)
                           }
@@ -3485,30 +3578,42 @@ jobs:
               let now: Date
               @Environment(\.widgetFamily) private var family
 
-              private func line(_ song: WidgetSnapshot.Song?) -> String {
+              private func line(_ song: WidgetSnapshot.Song?) -> String? {
                   // Only a song that is playing now is named here; the last one played is not.
-                  guard let song = song, WidgetRules.live(song, at: now) else { return "Not listening" }
+                  guard let song = song, WidgetRules.live(song, at: now) else { return nil }
                   return song.artist.isEmpty ? song.title : "\(song.title) · \(song.artist)"
               }
 
               var body: some View {
+                  let theirs = line(snapshot.playing?.theirs)
+                  let mine = line(snapshot.playing?.mine)
                   switch family {
                   case .accessoryInline:
-                      Label(line(snapshot.playing?.theirs), systemImage: "music.note")
+                      if let theirs = theirs {
+                          Label(theirs, systemImage: "music.note")
+                      } else if let mine = mine {
+                          Label(mine, systemImage: "music.note")
+                      } else {
+                          // No empty music line: the inline space falls back to the streak.
+                          Label("\(streak.count) · \(WidgetRules.short(streak))", systemImage: streak.count > 0 ? "flame.fill" : "flame")
+                      }
                   default:
-                      VStack(alignment: .leading, spacing: 1) {
+                      VStack(alignment: .leading, spacing: 2) {
                           Label("\(streak.count) day streak", systemImage: streak.count > 0 ? "flame.fill" : "flame")
                               .font(.headline)
                               .widgetAccentable()
-                          Label(line(snapshot.playing?.theirs), systemImage: "heart.fill").font(.caption).lineLimit(1)
-                          Label(line(snapshot.playing?.mine), systemImage: "person.fill").font(.caption).lineLimit(1)
+                          if let theirs = theirs { Label(theirs, systemImage: "heart.fill").font(.caption).lineLimit(1) }
+                          if let mine = mine { Label(mine, systemImage: "person.fill").font(.caption).lineLimit(1) }
+                          if theirs == nil && mine == nil {
+                              Text("No music right now").font(.caption).lineLimit(1)
+                          }
                       }
                       .frame(maxWidth: .infinity, alignment: .leading)
                   }
               }
           }
 
-          // MARK: the four widgets
+          // MARK: the widgets          // MARK: the four widgets
 
           struct StreakWidget: Widget {
               var body: some WidgetConfiguration {
@@ -3565,6 +3670,17 @@ jobs:
               }
           }
 
+          struct MusicWidget: Widget {
+              var body: some WidgetConfiguration {
+                  StaticConfiguration(kind: "YasndMusic", provider: YasndProvider(covers: true)) { entry in
+                      Gate(entry: entry, place: "music") { shown in MusicView(shown: shown) }
+                  }
+                  .configurationDisplayName("Listening now")
+                  .description("Both songs with larger album covers and no streak taking up space.")
+                  .supportedFamilies([.systemMedium])
+              }
+          }
+
           struct LockListeningWidget: Widget {
               var body: some WidgetConfiguration {
                   StaticConfiguration(kind: "YasndLockListening", provider: YasndProvider()) { entry in
@@ -3584,6 +3700,7 @@ jobs:
                   TodayWidget()
                   LockStreakWidget()
                   ListeningWidget()
+                  MusicWidget()
                   LockListeningWidget()
               }
           }
