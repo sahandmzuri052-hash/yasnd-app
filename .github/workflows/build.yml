@@ -2599,6 +2599,8 @@ jobs:
                   var cover: String?
                   /// Exact track ID, if Spotify supplied one. Older summaries omit it.
                   var trackId: String?
+                  /// The actual person; the server sets this independently of the widget owner.
+                  var person: String?
               }
               struct Playing: Codable, Equatable, Sendable {
                   var mine: Song?
@@ -2764,6 +2766,21 @@ jobs:
                   if source != .theirs, let song = playing?.mine { found.append(MusicPick(id: "mine", song: song)) }
                   return found
               }
+              /// Song marks stay the same on both phones. Older answers without identity get no guessed emoji.
+              static func musicMark(_ song: WidgetSnapshot.Song) -> String {
+                  if song.person == "her" { return "🐱" }
+                  if song.person == "you" { return "🐻" }
+                  return ""
+              }
+              static func musicTitle(_ song: WidgetSnapshot.Song) -> String {
+                  let mark = musicMark(song)
+                  return mark.isEmpty ? song.title : "\(mark) \(song.title)"
+              }
+              /// Only real song changes trigger the short symbol effect, never a new fetched-at timestamp.
+              static func musicSignal(_ picks: [MusicPick]) -> String {
+                  picks.map { "\($0.id):\($0.song.trackId ?? $0.song.title + "|" + $0.song.artist)" }.joined(separator: ";")
+              }
+
               /// A cover opens the exact song. No fabricated IDs or untrusted outside links.
               static func spotify(_ song: WidgetSnapshot.Song?) -> URL {
                   guard let id = song?.trackId, id.range(of: "^[A-Za-z0-9]{22}$", options: .regularExpression) != nil else { return link("music") }
@@ -3328,7 +3345,7 @@ jobs:
                           .lineLimit(1)
                           .minimumScaleFactor(0.8)
                           if let song = song {
-                              Text(song.title)
+                              Text(WidgetRules.musicTitle(song))
                                   .font((big ? Font.subheadline : Font.footnote).weight(.semibold))
                                   .foregroundStyle(live ? Color.white : HomeInk.dim)
                                   .lineLimit(1)
@@ -3426,7 +3443,7 @@ jobs:
                                   VStack(alignment: .leading, spacing: 3) {
                                       Text("\(name(pick)) · \(WidgetRules.live(pick.song, at: shown.now) ? "Now" : "Last played")")
                                           .font(.caption2).foregroundStyle(HomeInk.dim).lineLimit(1)
-                                      Text(pick.song.title).font(.headline).foregroundStyle(.white).lineLimit(2)
+                                      Text(WidgetRules.musicTitle(pick.song)).font(.headline).foregroundStyle(.white).lineLimit(2)
                                       Text(pick.song.artist).font(.caption).foregroundStyle(HomeInk.dim).lineLimit(1)
                                   }.frame(maxWidth: .infinity, alignment: .leading)
                               }
@@ -3554,7 +3571,7 @@ jobs:
                                   Link(destination: WidgetRules.spotify(song)) { Cover(data: shown.cover(song), size: 28) }
                                       .accessibilityLabel("Open \(song.title) in Spotify")
                                   Link(destination: WidgetRules.link("music")) { VStack(alignment: .leading, spacing: 0) {
-                                      Text(song.artist.isEmpty ? song.title : "\(song.title) · \(song.artist)").font(.footnote.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+                                      Text(song.artist.isEmpty ? WidgetRules.musicTitle(song) : "\(WidgetRules.musicTitle(song)) · \(song.artist)").font(.footnote.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
                                       Group {
                                           if WidgetRules.live(song, at: now) {
                                               Text("\(shown.who ?? "They") \(shown.who == nil ? "are" : "is") listening now")
@@ -3628,14 +3645,17 @@ jobs:
               @Environment(\.isLuminanceReduced) private var dimmed
               @Environment(\.accessibilityReduceMotion) private var reduced
               var body: some View {
-                  HStack(spacing: 0) {
-                      Image(systemName: "waveform")
-                          .font(.system(size: 11, weight: .semibold))
-                          .id(signal)
-                          .transition(.opacity)
+                  Group {
+                      if dimmed || reduced {
+                          Image(systemName: "waveform")
+                      } else {
+                          // Stable symbol identity: a real song change triggers a one-shot effect.
+                          Image(systemName: "waveform")
+                              .symbolEffect(.bounce, value: signal)
+                      }
                   }
-                  .animation(dimmed || reduced ? nil : .easeInOut(duration: 0.6), value: signal)
-                  .accessibilityLabel("Music playing")
+                  .font(.system(size: 11, weight: .semibold))
+                  .accessibilityLabel("Music playing; moves only when the song updates")
               }
           }
 
@@ -3650,7 +3670,7 @@ jobs:
                   WidgetRules.music(snapshot.playing, source: source).filter { WidgetRules.live($0.song, at: now) }
               }
               private func line(_ song: WidgetSnapshot.Song) -> String {
-                  song.artist.isEmpty ? song.title : "\(song.title) · \(song.artist)"
+                  song.artist.isEmpty ? WidgetRules.musicTitle(song) : "\(WidgetRules.musicTitle(song)) · \(song.artist)"
               }
 
               var body: some View {
@@ -3669,7 +3689,7 @@ jobs:
                                       .font(.caption.weight(.semibold)).widgetAccentable()
                               }
                               if !picks.isEmpty {
-                                  MusicBars(signal: picks.map { $0.song.title }.joined(separator: "|"))
+                                  MusicBars(signal: WidgetRules.musicSignal(picks))
                               }
                           }
                           ForEach(picks) { pick in
