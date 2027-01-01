@@ -2616,6 +2616,8 @@ jobs:
           enum WidgetRules {
               static let day: Double = 86_400_000
               static let warn: Double = 4 * 3_600_000
+              /// A requested interval, not a promise: iPhone schedules the actual reload.
+              static let refreshInterval: TimeInterval = 5 * 60
               static let places = ["chat", "camera", "plans", "movies", "music"]
               /// A song heard playing counts as playing now for this long.
               static let songWindow: Double = 20 * 60_000
@@ -2715,8 +2717,8 @@ jobs:
                   return min(1, max(0, Double(streak.count) / Double(at)))
               }
 
-              /// Where a tap on the streak leads: the camera while this person's photo is missing, else the chat.
-              static func streakPlace(_ streak: WidgetSnapshot.Streak) -> String { return streak.mine ? "chat" : "camera" }
+              /// Streak taps always open Chat, whether or not today's photo has been sent.
+              static func streakPlace(_ streak: WidgetSnapshot.Streak) -> String { return "chat" }
 
               static func link(_ place: String) -> URL {
                   return URL(string: "yasnd://open/" + (places.contains(place) ? place : "chat"))!
@@ -2999,7 +3001,7 @@ jobs:
                       if let snapshot = load.snapshot { moments.append(contentsOf: WidgetRules.moments(snapshot, from: now)) }
                       let entries = moments.map { YasndEntry(date: $0, load: load, hide: false) }
                       // An unlinked widget asks again soon, so it fills in shortly after its code is typed into the app.
-                      let wait: TimeInterval = load.state == .ready ? 900 : (load.state == .setup ? 300 : 1800)
+                      let wait: TimeInterval = load.state == .ready ? WidgetRules.refreshInterval : (load.state == .setup ? 300 : 1800)
                       completion(Timeline(entries: entries, policy: .after(now.addingTimeInterval(wait))))
                   }
               }
@@ -3684,7 +3686,7 @@ jobs:
           struct LockListeningWidget: Widget {
               var body: some WidgetConfiguration {
                   StaticConfiguration(kind: "YasndLockListening", provider: YasndProvider()) { entry in
-                      Gate(entry: entry, place: nil) { shown in LockListeningView(snapshot: shown.snapshot, streak: shown.streak, now: entry.date) }
+                      Gate(entry: entry, place: "music") { shown in LockListeningView(snapshot: shown.snapshot, streak: shown.streak, now: entry.date) }
                   }
                   .configurationDisplayName("Listening now")
                   .description("Your streak and the song each of you is playing, on the Lock Screen. No names.")
