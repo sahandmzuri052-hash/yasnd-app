@@ -3202,6 +3202,39 @@ jobs:
               }
           }
 
+          // A widget with nothing to set up and nothing to fetch. If this one draws and the others stay empty, the fault is in
+          // their setup; if this one stays empty too, iPhone is not starting the widget part at all.
+          struct CheckEntry: TimelineEntry { let date: Date; let shared: Bool }
+
+          struct CheckProvider: TimelineProvider {
+              private func entry() -> CheckEntry {
+                  let kept = UserDefaults(suiteName: WidgetLink.group)?.string(forKey: "widgetKey") ?? ""
+                  return CheckEntry(date: Date(), shared: !kept.isEmpty)
+              }
+              func placeholder(in context: Context) -> CheckEntry { return CheckEntry(date: Date(), shared: false) }
+              func getSnapshot(in context: Context, completion: @escaping (CheckEntry) -> Void) { completion(entry()) }
+              func getTimeline(in context: Context, completion: @escaping (Timeline<CheckEntry>) -> Void) {
+                  completion(Timeline(entries: [entry()], policy: .after(Date().addingTimeInterval(900))))
+              }
+          }
+
+          struct CheckWidget: Widget {
+              var body: some WidgetConfiguration {
+                  StaticConfiguration(kind: "YasndCheck", provider: CheckProvider()) { entry in
+                      VStack(alignment: .leading, spacing: 6) {
+                          Text("Widgets work").font(.headline).foregroundStyle(.white)
+                          Text(entry.date, style: .time).font(.subheadline).foregroundStyle(.white.opacity(0.7))
+                          Text(entry.shared ? "Key from app: yes" : "Key from app: no").font(.caption).foregroundStyle(.white.opacity(0.7))
+                      }
+                      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                      .containerBackground(for: .widget) { Color.black }
+                  }
+                  .configurationDisplayName("Widget check")
+                  .description("Shows whether widgets can run on this iPhone.")
+                  .supportedFamilies([.systemSmall])
+              }
+          }
+
           @main
           struct YasndWidgetBundle: WidgetBundle {
               var body: some Widget {
@@ -3209,6 +3242,7 @@ jobs:
                   StreakPlanWidget()
                   TodayWidget()
                   LockStreakWidget()
+                  CheckWidget()
               }
           }
           SWIFT
