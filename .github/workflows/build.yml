@@ -3238,6 +3238,33 @@ jobs:
               }
           }
 
+          struct LockListeningView: View {
+              let snapshot: WidgetSnapshot
+              let streak: WidgetSnapshot.Streak
+              @Environment(\.widgetFamily) private var family
+
+              private func line(_ song: WidgetSnapshot.Song?) -> String {
+                  guard let song = song else { return "Not listening" }
+                  return song.artist.isEmpty ? song.title : "\(song.title) · \(song.artist)"
+              }
+
+              var body: some View {
+                  switch family {
+                  case .accessoryInline:
+                      Label(line(snapshot.playing?.theirs), systemImage: "music.note")
+                  default:
+                      VStack(alignment: .leading, spacing: 1) {
+                          Label("\(streak.count) day streak", systemImage: streak.count > 0 ? "flame.fill" : "flame")
+                              .font(.headline)
+                              .widgetAccentable()
+                          Label(line(snapshot.playing?.theirs), systemImage: "heart.fill").font(.caption).lineLimit(1)
+                          Label(line(snapshot.playing?.mine), systemImage: "person.fill").font(.caption).lineLimit(1)
+                      }
+                      .frame(maxWidth: .infinity, alignment: .leading)
+                  }
+              }
+          }
+
           // MARK: the four widgets
 
           struct StreakWidget: Widget {
@@ -3295,6 +3322,17 @@ jobs:
               }
           }
 
+          struct LockListeningWidget: Widget {
+              var body: some WidgetConfiguration {
+                  StaticConfiguration(kind: "YasndLockListening", provider: YasndProvider()) { entry in
+                      Gate(entry: entry, place: nil) { snapshot, streak, _ in LockListeningView(snapshot: snapshot, streak: streak) }
+                  }
+                  .configurationDisplayName("Listening now")
+                  .description("Your streak and the song each of you is playing, on the Lock Screen. No names.")
+                  .supportedFamilies([.accessoryRectangular, .accessoryInline])
+              }
+          }
+
           @main
           struct YasndWidgetBundle: WidgetBundle {
               var body: some Widget {
@@ -3303,6 +3341,7 @@ jobs:
                   TodayWidget()
                   LockStreakWidget()
                   ListeningWidget()
+                  LockListeningWidget()
               }
           }
           SWIFT
