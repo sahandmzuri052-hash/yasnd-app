@@ -2588,6 +2588,16 @@ jobs:
               var together: Int?
               var night: Night?
               var unread: Int
+              struct Song: Codable, Equatable, Sendable {
+                  var title: String
+                  var artist: String
+              }
+              struct Playing: Codable, Equatable, Sendable {
+                  var mine: Song?
+                  var theirs: Song?
+              }
+              /// What each is playing right now, as words only. Missing from an older answer.
+              var playing: Playing?
 
               /// Only an answer in the shape this build knows is shown.
               static func read(_ data: Data) -> WidgetSnapshot? {
@@ -2706,7 +2716,8 @@ jobs:
                   return WidgetSnapshot(v: 1, at: moment, partner: "",
                       streak: WidgetSnapshot.Streak(count: 12, best: 12, mine: true, theirs: false, endsAt: moment + 6 * 3_600_000, nextAt: 14, togo: 2, recoverable: 0),
                       plan: WidgetSnapshot.Plan(title: "Dinner out", at: moment + 2 * day, place: nil),
-                      together: 365, night: nil, unread: 0)
+                      together: 365, night: nil, unread: 0,
+                      playing: WidgetSnapshot.Playing(mine: nil, theirs: WidgetSnapshot.Song(title: "Song title", artist: "Artist")))
               }
           }
           SWIFT
@@ -3043,6 +3054,52 @@ jobs:
               }
           }
 
+          // MARK: listening now
+
+          struct SongRow: View {
+              let name: String
+              let song: WidgetSnapshot.Song?
+
+              var body: some View {
+                  VStack(alignment: .leading, spacing: 0) {
+                      Text(name).font(.caption2.weight(.semibold)).foregroundStyle(Ink.dim).lineLimit(1)
+                      if let song = song {
+                          Text(song.title).font(.subheadline.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
+                          if !song.artist.isEmpty { Text(song.artist).font(.caption2).foregroundStyle(Ink.dim).lineLimit(1) }
+                      } else {
+                          Text("Not listening").font(.subheadline).foregroundStyle(Ink.dim).lineLimit(1)
+                      }
+                  }
+                  .frame(maxWidth: .infinity, alignment: .leading)
+              }
+          }
+
+          struct ListeningView: View {
+              let snapshot: WidgetSnapshot
+              let streak: WidgetSnapshot.Streak
+              let who: String?
+              let now: Date
+
+              var body: some View {
+                  HStack(spacing: 14) {
+                      StreakBlock(streak: streak, who: who, now: now)
+                      Rectangle().fill(Ink.faint).frame(width: 1)
+                      VStack(alignment: .leading, spacing: 4) {
+                          Label("Listening now", systemImage: "music.note")
+                              .font(.caption2.weight(.semibold))
+                              .foregroundStyle(Ink.pink)
+                          Spacer(minLength: 0)
+                          SongRow(name: who ?? "Them", song: snapshot.playing?.theirs)
+                          SongRow(name: "You", song: snapshot.playing?.mine)
+                          Spacer(minLength: 0)
+                          // A widget is refreshed by iPhone every so often, so it says how old its answer is.
+                          Text("As of \(WidgetRules.date(snapshot.at), style: .time)").font(.caption2).foregroundStyle(Ink.dim).lineLimit(1)
+                      }
+                      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                  }
+              }
+          }
+
           // MARK: Today
 
           struct TodayRow<Detail: View>: View {
@@ -3227,6 +3284,17 @@ jobs:
               }
           }
 
+          struct ListeningWidget: Widget {
+              var body: some WidgetConfiguration {
+                  StaticConfiguration(kind: "YasndListening", provider: YasndProvider()) { entry in
+                      Gate(entry: entry, place: nil) { snapshot, streak, who in ListeningView(snapshot: snapshot, streak: streak, who: who, now: entry.date) }
+                  }
+                  .configurationDisplayName("Listening now and streak")
+                  .description("Your streak beside the song each of you is playing. Words only, never a picture.")
+                  .supportedFamilies([.systemMedium])
+              }
+          }
+
           @main
           struct YasndWidgetBundle: WidgetBundle {
               var body: some Widget {
@@ -3234,6 +3302,7 @@ jobs:
                   StreakPlanWidget()
                   TodayWidget()
                   LockStreakWidget()
+                  ListeningWidget()
               }
           }
           SWIFT
