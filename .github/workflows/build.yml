@@ -2597,6 +2597,8 @@ jobs:
                   var live: Bool?
                   /// The album cover's address at Spotify's own picture host.
                   var cover: String?
+                  /// Exact track ID, if Spotify supplied one. Older summaries omit it.
+                  var trackId: String?
               }
               struct Playing: Codable, Equatable, Sendable {
                   var mine: Song?
@@ -2748,6 +2750,24 @@ jobs:
               static func cover(_ song: WidgetSnapshot.Song?) -> URL? {
                   guard let text = song?.cover, let url = URL(string: text), url.scheme == "https", let host = url.host, coverHosts.contains(host) else { return nil }
                   return url
+              }
+
+              enum MusicSource: String { case mine, theirs, both }
+              struct MusicPick: Identifiable {
+                  let id: String
+                  let song: WidgetSnapshot.Song
+              }
+              /// Selection never substitutes the other person's song for a missing chosen one.
+              static func music(_ playing: WidgetSnapshot.Playing?, source: MusicSource) -> [MusicPick] {
+                  var found: [MusicPick] = []
+                  if source != .mine, let song = playing?.theirs { found.append(MusicPick(id: "theirs", song: song)) }
+                  if source != .theirs, let song = playing?.mine { found.append(MusicPick(id: "mine", song: song)) }
+                  return found
+              }
+              /// A cover opens the exact song. No fabricated IDs or untrusted outside links.
+              static func spotify(_ song: WidgetSnapshot.Song?) -> URL {
+                  guard let id = song?.trackId, id.range(of: "^[A-Za-z0-9]{22}$", options: .regularExpression) != nil else { return link("music") }
+                  return URL(string: "https://open.spotify.com/track/" + id)!
               }
 
               /// What to say about the answer itself, or nothing while it is recent: the last ask failed, or it is old.
@@ -2974,9 +2994,9 @@ jobs:
               /// Only the widgets that draw album covers fetch them.
               var covers: Bool = false
 
-              private func ask() async -> WidgetLoad {
+              private func ask(in family: WidgetFamily) async -> WidgetLoad {
                   var load = await WidgetStore.load()
-                  if covers, let snapshot = load.snapshot { load.covers = await WidgetCovers.load(snapshot) }
+                  if covers, family == .systemSmall || family == .systemMedium || family == .systemLarge, let snapshot = load.snapshot { load.covers = await WidgetCovers.load(snapshot) }
                   return load
               }
 
@@ -2988,7 +3008,7 @@ jobs:
               func getSnapshot(in context: Context, completion: @escaping (YasndEntry) -> Void) {
                   if context.isPreview { completion(placeholder(in: context)); return }
                   Task {
-                      let load = await ask()
+                      let load = await ask(in: context.family)
                       completion(YasndEntry(date: Date(), load: load, hide: false))
                   }
               }
@@ -2996,7 +3016,7 @@ jobs:
               func getTimeline(in context: Context, completion: @escaping (Timeline<YasndEntry>) -> Void) {
                   Task {
                       let now = Date()
-                      let load = await ask()
+                      let load = await ask(in: context.family)
                       var moments: [Date] = [now]
                       if let snapshot = load.snapshot { moments.append(contentsOf: WidgetRules.moments(snapshot, from: now)) }
                       let entries = moments.map { YasndEntry(date: $0, load: load, hide: false) }
@@ -3289,8 +3309,9 @@ jobs:
               var body: some View {
                   let live = WidgetRules.live(song, at: now)
                   HStack(spacing: 9) {
-                      Cover(data: cover, size: big ? 46 : 34)
-                      VStack(alignment: .leading, spacing: 0) {
+                      Link(destination: WidgetRules.spotify(song)) { Cover(data: cover, size: big ? 46 : 34) }
+                          .accessibilityLabel("Open \(song?.title ?? "Music") in Spotify")
+                      Link(destination: WidgetRules.link("music")) { VStack(alignment: .leading, spacing: 0) {
                           Group {
                               if song == nil {
                                   Text(name)
@@ -3315,6 +3336,7 @@ jobs:
                           } else {
                               Text("Not listening").font(big ? Font.subheadline : Font.footnote).foregroundStyle(HomeInk.dim).lineLimit(1)
                           }
+                      }
                       }
                       Spacer(minLength: 0)
                   }
@@ -3344,7 +3366,6 @@ jobs:
                           .frame(width: 92)
                       Rectangle().fill(HomeInk.faint).frame(width: 1)
                       if anySong {
-                          Link(destination: WidgetRules.link("music")) {
                               VStack(alignment: .leading, spacing: 6) {
                                   heading
                                   Spacer(minLength: 0)
@@ -3353,7 +3374,6 @@ jobs:
                                   Spacer(minLength: 0)
                               }
                               .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                          }
                       } else if let plan = WidgetRules.plan(shown.snapshot, at: shown.now) {
                           // No empty song rows: the space becomes useful until someone plays something.
                           Link(destination: WidgetRules.link("plans")) { PlanBlock(plan: plan, now: shown.now) }
@@ -3373,30 +3393,59 @@ jobs:
               }
           }
 
-          /// The music-only medium widget: both songs get the same large cover and the full width.
+          /// A compact medium card: one large album for a chosen person, or two clean song rows.
           struct MusicView: View {
               let shown: Shown
+              var source: WidgetRules.MusicSource = .both
+              @Environment(\.widgetFamily) private var family
 
-              private var anySong: Bool {
-                  shown.snapshot.playing?.theirs != nil || shown.snapshot.playing?.mine != nil
-              }
+              private var picks: [WidgetRules.MusicPick] { WidgetRules.music(shown.snapshot.playing, source: source) }
+              private func name(_ pick: WidgetRules.MusicPick) -> String { pick.id == "mine" ? "You" : shown.who ?? "Them" }
 
               var body: some View {
-                  VStack(alignment: .leading, spacing: 8) {
-                      HStack(spacing: 4) {
-                          Label("Listening now", systemImage: "music.note").font(.caption2.weight(.semibold)).foregroundStyle(HomeInk.dim).lineLimit(1)
+                  VStack(alignment: .leading, spacing: 6) {
+                      HStack {
+                          Link(destination: WidgetRules.link("music")) {
+                              Text(source == .mine ? "YOUR MUSIC" : source == .theirs ? "THEIR MUSIC" : "OUR MUSIC")
+                                  .font(.caption2.weight(.semibold)).foregroundStyle(HomeInk.dim).lineLimit(1)
+                          }
                           Spacer(minLength: 0)
-                          Text(WidgetRules.updated(shown.snapshot, at: shown.now, failed: shown.failed)).font(.caption2).foregroundStyle(HomeInk.dim).lineLimit(1)
+                          Link(destination: WidgetRules.link("chat")) {
+                              HStack(spacing: 3) {
+                                  Image(systemName: "flame.fill").foregroundStyle(HomeInk.flame)
+                                  Text("\(shown.streak.count)").foregroundStyle(.white)
+                              }.font(.caption.weight(.bold))
+                          }.accessibilityLabel("\(shown.streak.count) day streak. Open Chat")
                       }
                       Spacer(minLength: 0)
-                      if anySong {
-                          SongRow(name: shown.who ?? "Them", song: shown.snapshot.playing?.theirs, cover: shown.cover(shown.snapshot.playing?.theirs), now: shown.now, big: true)
-                          SongRow(name: "You", song: shown.snapshot.playing?.mine, cover: shown.cover(shown.snapshot.playing?.mine), now: shown.now, big: true)
+                      if picks.count == 1, let pick = picks.first {
+                          HStack(spacing: 12) {
+                              Link(destination: WidgetRules.spotify(pick.song)) { Cover(data: shown.cover(pick.song), size: 80) }
+                                  .accessibilityLabel("Open \(pick.song.title) in Spotify")
+                              Link(destination: WidgetRules.link("music")) {
+                                  VStack(alignment: .leading, spacing: 3) {
+                                      Text("\(name(pick)) · \(WidgetRules.live(pick.song, at: shown.now) ? "Now" : "Last played")")
+                                          .font(.caption2).foregroundStyle(HomeInk.dim).lineLimit(1)
+                                      Text(pick.song.title).font(.headline).foregroundStyle(.white).lineLimit(2)
+                                      Text(pick.song.artist).font(.caption).foregroundStyle(HomeInk.dim).lineLimit(1)
+                                  }.frame(maxWidth: .infinity, alignment: .leading)
+                              }
+                          }
+                      } else if !picks.isEmpty {
+                          ForEach(picks) { pick in
+                              SongRow(name: name(pick), song: pick.song, cover: shown.cover(pick.song), now: shown.now, big: true)
+                          }
                       } else {
-                          Text("No music right now").font(.headline).foregroundStyle(.white)
-                          Text("Tap to open Music").font(.caption2).foregroundStyle(HomeInk.dim)
+                          Link(destination: WidgetRules.link("music")) {
+                              VStack(alignment: .leading, spacing: 3) {
+                                  Text("No music right now").font(.headline).foregroundStyle(.white)
+                                  Text("Tap to open Music").font(.caption2).foregroundStyle(HomeInk.dim)
+                              }
+                          }
                       }
                       Spacer(minLength: 0)
+                      Text(WidgetRules.updated(shown.snapshot, at: shown.now, failed: shown.failed))
+                          .font(.system(size: 9)).foregroundStyle(HomeInk.dim).lineLimit(1)
                   }
                   .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
               }
@@ -3501,10 +3550,10 @@ jobs:
                       }
                       Rectangle().fill(HomeInk.faint).frame(height: 1)
                       if let song = snapshot.playing?.theirs {
-                          Link(destination: WidgetRules.link("music")) {
                               HStack(spacing: 10) {
-                                  Cover(data: shown.cover(song), size: 28)
-                                  VStack(alignment: .leading, spacing: 0) {
+                                  Link(destination: WidgetRules.spotify(song)) { Cover(data: shown.cover(song), size: 28) }
+                                      .accessibilityLabel("Open \(song.title) in Spotify")
+                                  Link(destination: WidgetRules.link("music")) { VStack(alignment: .leading, spacing: 0) {
                                       Text(song.artist.isEmpty ? song.title : "\(song.title) · \(song.artist)").font(.footnote.weight(.semibold)).foregroundStyle(.white).lineLimit(1)
                                       Group {
                                           if WidgetRules.live(song, at: now) {
@@ -3516,11 +3565,10 @@ jobs:
                                           }
                                       }
                                       .font(.caption2).foregroundStyle(HomeInk.dim).lineLimit(1)
-                                  }
+                                  } }
                                   Spacer(minLength: 0)
                               }
                               .frame(maxWidth: .infinity, alignment: .leading)
-                          }
                       }
                       if let night = snapshot.night {
                           Link(destination: WidgetRules.link("movies")) {
@@ -3574,41 +3622,62 @@ jobs:
               }
           }
 
+          /// A music sign, not an audio waveform: only briefly transitions when the widget's song changes.
+          struct MusicBars: View {
+              let signal: String
+              @Environment(\.isLuminanceReduced) private var dimmed
+              @Environment(\.accessibilityReduceMotion) private var reduced
+              var body: some View {
+                  HStack(spacing: 0) {
+                      Image(systemName: "waveform")
+                          .font(.system(size: 11, weight: .semibold))
+                          .id(signal)
+                          .transition(.opacity)
+                  }
+                  .animation(dimmed || reduced ? nil : .easeInOut(duration: 0.6), value: signal)
+                  .accessibilityLabel("Music playing")
+              }
+          }
+
           struct LockListeningView: View {
               let snapshot: WidgetSnapshot
               let streak: WidgetSnapshot.Streak
               let now: Date
+              var source: WidgetRules.MusicSource = .both
               @Environment(\.widgetFamily) private var family
 
-              private func line(_ song: WidgetSnapshot.Song?) -> String? {
-                  // Only a song that is playing now is named here; the last one played is not.
-                  guard let song = song, WidgetRules.live(song, at: now) else { return nil }
-                  return song.artist.isEmpty ? song.title : "\(song.title) · \(song.artist)"
+              private var picks: [WidgetRules.MusicPick] {
+                  WidgetRules.music(snapshot.playing, source: source).filter { WidgetRules.live($0.song, at: now) }
+              }
+              private func line(_ song: WidgetSnapshot.Song) -> String {
+                  song.artist.isEmpty ? song.title : "\(song.title) · \(song.artist)"
               }
 
               var body: some View {
-                  let theirs = line(snapshot.playing?.theirs)
-                  let mine = line(snapshot.playing?.mine)
                   switch family {
                   case .accessoryInline:
-                      if let theirs = theirs {
-                          Label(theirs, systemImage: "music.note")
-                      } else if let mine = mine {
-                          Label(mine, systemImage: "music.note")
+                      if let pick = picks.first {
+                          Label(line(pick.song), systemImage: "waveform")
                       } else {
-                          // No empty music line: the inline space falls back to the streak.
                           Label("\(streak.count) · \(WidgetRules.short(streak))", systemImage: streak.count > 0 ? "flame.fill" : "flame")
                       }
                   default:
-                      VStack(alignment: .leading, spacing: 2) {
-                          Label("\(streak.count) day streak", systemImage: streak.count > 0 ? "flame.fill" : "flame")
-                              .font(.headline)
-                              .widgetAccentable()
-                          if let theirs = theirs { Label(theirs, systemImage: "heart.fill").font(.caption).lineLimit(1) }
-                          if let mine = mine { Label(mine, systemImage: "person.fill").font(.caption).lineLimit(1) }
-                          if theirs == nil && mine == nil {
-                              Text("No music right now").font(.caption).lineLimit(1)
+                      VStack(alignment: .leading, spacing: 1) {
+                          HStack(spacing: 6) {
+                              Link(destination: WidgetRules.link("chat")) {
+                                  Label("\(streak.count)", systemImage: streak.count > 0 ? "flame.fill" : "flame")
+                                      .font(.caption.weight(.semibold)).widgetAccentable()
+                              }
+                              if !picks.isEmpty {
+                                  MusicBars(signal: picks.map { $0.song.title }.joined(separator: "|"))
+                              }
                           }
+                          ForEach(picks) { pick in
+                              Link(destination: WidgetRules.link("music")) {
+                                  Text(line(pick.song)).font(.caption).lineLimit(1)
+                              }
+                          }
+                          if picks.isEmpty { Text("No music right now").font(.caption).lineLimit(1) }
                       }
                       .frame(maxWidth: .infinity, alignment: .leading)
                   }
@@ -3677,8 +3746,8 @@ jobs:
                   StaticConfiguration(kind: "YasndMusic", provider: YasndProvider(covers: true)) { entry in
                       Gate(entry: entry, place: "music") { shown in MusicView(shown: shown) }
                   }
-                  .configurationDisplayName("Listening now")
-                  .description("Both songs with larger album covers and no streak taking up space.")
+                  .configurationDisplayName("Both music")
+                  .description("Both songs, Spotify album-cover taps and a small streak.")
                   .supportedFamilies([.systemMedium])
               }
           }
@@ -3688,9 +3757,48 @@ jobs:
                   StaticConfiguration(kind: "YasndLockListening", provider: YasndProvider()) { entry in
                       Gate(entry: entry, place: "music") { shown in LockListeningView(snapshot: shown.snapshot, streak: shown.streak, now: entry.date) }
                   }
-                  .configurationDisplayName("Listening now")
+                  .configurationDisplayName("Both music and streak")
                   .description("Your streak and the song each of you is playing, on the Lock Screen. No names.")
                   .supportedFamilies([.accessoryRectangular, .accessoryInline])
+              }
+          }
+
+          struct YourMusicWidget: Widget {
+              var body: some WidgetConfiguration {
+                  StaticConfiguration(kind: "YasndYourMusic", provider: YasndProvider(covers: true)) { entry in
+                      Gate(entry: entry, place: "music") { shown in
+                          SelectedMusicView(shown: shown, source: .mine)
+                      }
+                  }
+                  .configurationDisplayName("Your music")
+                  .description("Only your music. Compact Home Screen cover and name-free Lock Screen music.")
+                  .supportedFamilies([.systemMedium, .accessoryRectangular, .accessoryInline])
+              }
+          }
+
+          struct TheirMusicWidget: Widget {
+              var body: some WidgetConfiguration {
+                  StaticConfiguration(kind: "YasndTheirMusic", provider: YasndProvider(covers: true)) { entry in
+                      Gate(entry: entry, place: "music") { shown in
+                          SelectedMusicView(shown: shown, source: .theirs)
+                      }
+                  }
+                  .configurationDisplayName("Their music")
+                  .description("Only your partner’s music. Home Screen covers and name-free Lock Screen music.")
+                  .supportedFamilies([.systemMedium, .accessoryRectangular, .accessoryInline])
+              }
+          }
+
+          struct SelectedMusicView: View {
+              let shown: Shown
+              let source: WidgetRules.MusicSource
+              @Environment(\.widgetFamily) private var family
+              var body: some View {
+                  switch family {
+                  case .accessoryRectangular, .accessoryInline:
+                      LockListeningView(snapshot: shown.snapshot, streak: shown.streak, now: shown.now, source: source)
+                  default: MusicView(shown: shown, source: source)
+                  }
               }
           }
 
@@ -3704,6 +3812,8 @@ jobs:
                   ListeningWidget()
                   MusicWidget()
                   LockListeningWidget()
+                  YourMusicWidget()
+                  TheirMusicWidget()
               }
           }
           SWIFT
